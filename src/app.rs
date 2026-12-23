@@ -519,7 +519,7 @@ impl TermApp {
                 let mut selected = self.active_project.clone();
                 let mut remove = None;
                 let mut open = None;
-                ui.scroll().max_h(200).children(|ui| {
+                ui.scroll().w_fill().max_h(200).children(|ui| {
                     if projects.is_empty() {
                         ui.text("还没有项目，点 + 添加一个目录")
                             .text_sm()

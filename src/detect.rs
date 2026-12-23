@@ -158,6 +158,13 @@ fn probe_version(exe: &Path, path: &std::ffi::OsStr) -> Option<String> {
             .unwrap_or_else(|| exe.to_string_lossy().into_owned());
         let mut command = Command::new("cmd");
         command.arg("/C").arg(format!("{name} --version"));
+        // Without CREATE_NO_WINDOW this helper console flashes a black window
+        // beside the GUI app, which has no console of its own.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
         command
     } else {
         let mut command = Command::new(exe);
