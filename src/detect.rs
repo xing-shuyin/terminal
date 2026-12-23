@@ -34,14 +34,16 @@ pub fn detect(dir: &Path) -> Vec<DetectedCommand> {
 /// A known AI command-line tool: what to call it, and whether it is here.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AiCli {
-    pub name: &'static str,
-    pub bin: &'static str,
-    pub vendor: &'static str,
+    pub name: String,
+    pub bin: String,
+    pub vendor: String,
     pub installed: bool,
     pub version: Option<String>,
     /// The executable found on PATH, so runs work even when the shell's own
     /// PATH lacks its directory (as with fnm/nvm installs).
     pub exe: Option<PathBuf>,
+    /// Added by the user, so it can be removed again.
+    pub custom: bool,
 }
 
 /// The AI CLIs looked for, in display order.
@@ -67,29 +69,40 @@ const AI_CLIS: [(&str, &str, &str); 19] = [
     ("mods", "mods", "Charm"),
 ];
 
-/// Every known AI CLI, none checked yet.
-pub fn ai_cli_catalog() -> Vec<AiCli> {
+/// Every known AI CLI, none checked yet: the built-in catalog plus the user's
+/// own, as `(name, bin)`.
+pub fn ai_cli_catalog(custom: &[(String, String)]) -> Vec<AiCli> {
     AI_CLIS
         .iter()
         .map(|&(name, bin, vendor)| AiCli {
-            name,
-            bin,
-            vendor,
+            name: name.to_string(),
+            bin: bin.to_string(),
+            vendor: vendor.to_string(),
             installed: false,
             version: None,
             exe: None,
+            custom: false,
         })
+        .chain(custom.iter().map(|(name, bin)| AiCli {
+            name: name.clone(),
+            bin: bin.clone(),
+            vendor: "自定义".to_string(),
+            installed: false,
+            version: None,
+            exe: None,
+            custom: true,
+        }))
         .collect()
 }
 
 /// Checks each known AI CLI against the login shell's PATH and asks it for
 /// its version. Blocking: run it on a background thread.
-pub fn scan_ai_clis() -> Vec<AiCli> {
+pub fn scan_ai_clis(custom: &[(String, String)]) -> Vec<AiCli> {
     let path = login_path();
-    ai_cli_catalog()
+    ai_cli_catalog(custom)
         .into_iter()
         .map(|mut cli| {
-            if let Some(exe) = find_exe(&path, cli.bin) {
+            if let Some(exe) = find_exe(&path, &cli.bin) {
                 cli.installed = true;
                 cli.version = probe_version(&exe, &path);
                 cli.exe = Some(exe);
@@ -99,13 +112,23 @@ pub fn scan_ai_clis() -> Vec<AiCli> {
         .collect()
 }
 
+/// Whether `bin` is found on the PATH a terminal would have, as a quick check
+/// before a CLI is added by hand.
+pub fn find_ai_cli(bin: &str) -> bool {
+    find_exe(&login_path(), bin).is_some()
+}
+
 /// The PATH a terminal would have: the login shell's on Unix, so that tools
 /// installed by fnm, nvm or Homebrew are found even when the app was opened
-/// from Finder; on Windows the registry's, which cmd can actually use.
+/// from Finder; on Windows the registry's plus fnm's, which cmd can use.
 fn login_path() -> std::ffi::OsString {
     #[cfg(windows)]
     if let Some(path) = crate::shell_env::windows_path() {
-        return path;
+        return crate::shell_env::fnm_env(&path)
+            .into_iter()
+            .find(|(name, _)| name == "PATH")
+            .map(|(_, value)| value)
+            .unwrap_or(path);
     }
     #[cfg(unix)]
     if let Ok(shell) = std::env::var("SHELL")
@@ -658,10 +681,11 @@ mod tests {
 
     #[test]
     fn the_ai_cli_catalog_is_unique() {
-        let catalog = ai_cli_catalog();
+        let catalog = ai_cli_catalog(&[("Mine".into(), "mine".into())]);
         assert!(catalog.iter().any(|c| c.bin == "claude"));
         assert!(catalog.iter().any(|c| c.bin == "opencode"));
-        let bins: HashSet<&str> = catalog.iter().map(|c| c.bin).collect();
+        assert!(catalog.iter().any(|c| c.bin == "mine" && c.custom));
+        let bins: HashSet<&str> = catalog.iter().map(|c| c.bin.as_str()).collect();
         assert_eq!(bins.len(), catalog.len(), "no binary is listed twice");
     }
 

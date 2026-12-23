@@ -230,6 +230,10 @@ impl TermTab {
                 let copy = self.selection_text.clone();
                 if !copy.is_empty() {
                     ui.copy_text(&copy);
+                    // Consume the selection like a console does, so the next
+                    // Ctrl+C is an interrupt again.
+                    self.selection = None;
+                    self.selection_text.clear();
                 }
             }
             self.write(&encoded.bytes);

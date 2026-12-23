@@ -43,6 +43,16 @@ pub struct Store {
     /// Extra arguments per AI CLI binary, such as `--model opus` for `claude`.
     #[serde(default)]
     pub ai_args: std::collections::BTreeMap<String, String>,
+    /// AI CLIs the user added, beyond the built-in catalog.
+    #[serde(default)]
+    pub ai_custom: Vec<CustomAi>,
+}
+
+/// A user-added AI CLI, shown beside the built-in ones when its binary is found.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct CustomAi {
+    pub name: String,
+    pub bin: String,
 }
 
 impl Store {

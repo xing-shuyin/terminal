@@ -62,7 +62,10 @@ pub fn encode(shortcuts: &[Shortcut], text: &str, has_selection: bool) -> Encode
                         out.copy = true;
                     }
                 } else if ctrl {
-                    if !is_apple() && shift && c == 'c' {
+                    // Windows consoles copy an active selection with plain
+                    // Ctrl+C; elsewhere, and without a selection, it keeps its
+                    // interrupt meaning (Ctrl+Shift+C copies).
+                    if !is_apple() && c == 'c' && (shift || (cfg!(windows) && has_selection)) {
                         out.copy = has_selection;
                     } else if let Some(byte) = control_byte(c) {
                         out.bytes.push(byte);
@@ -287,6 +290,27 @@ mod tests {
             KeyCode::Named(Key::Left),
         );
         assert_eq!(encode(&[ctrl_left], "", false).bytes, b"\x1bb");
+    }
+
+    #[test]
+    fn ctrl_c_copies_a_selection_on_windows_only() {
+        let ctrl_c = || {
+            shortcut(
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+                KeyCode::Char('c'),
+            )
+        };
+        assert_eq!(encode(&[ctrl_c()], "", false).bytes, vec![3]);
+        if cfg!(windows) {
+            let out = encode(&[ctrl_c()], "", true);
+            assert!(out.copy);
+            assert!(out.bytes.is_empty());
+        } else {
+            assert_eq!(encode(&[ctrl_c()], "", true).bytes, vec![3]);
+        }
     }
 
     #[test]

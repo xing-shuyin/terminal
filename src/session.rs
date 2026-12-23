@@ -130,7 +130,13 @@ impl Session {
         cmd.cwd(cwd);
         #[cfg(windows)]
         if let Some(path) = crate::shell_env::windows_path() {
-            cmd.env("PATH", path);
+            cmd.env("PATH", &path);
+            // The registry PATH has the fnm binary but not the node it
+            // manages; `fnm env` makes npm and `fnm use` work like in a shell
+            // that loaded fnm.
+            for (name, value) in crate::shell_env::fnm_env(&path) {
+                cmd.env(name, value);
+            }
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");

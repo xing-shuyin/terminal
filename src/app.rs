@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use cpui::{App, Color, FileDialog, IconName, Rect, Style, Ui, Waker};
 
 use crate::detect::{self, AiCli, DetectedCommand};
-use crate::project::{Project, SavedCommand, Store, home};
+use crate::project::{CustomAi, Project, SavedCommand, Store, home};
 use crate::termview::TermTab;
 
 cpui::actions! {
@@ -57,6 +57,12 @@ pub struct TermApp {
     ai_scan_enabled: bool,
     ai_args_editing: Option<String>,
     ai_args_draft: String,
+    /// Name and binary being typed in the "add AI CLI" dialog.
+    ai_add_draft: (String, String),
+    /// Whether the "add AI CLI" dialog is open.
+    ai_add_open: bool,
+    /// Errors in those fields, shown under them.
+    ai_add_error: Option<String>,
 }
 
 impl TermApp {
@@ -89,11 +95,14 @@ impl TermApp {
             pick_project: false,
             toast: None,
             booted: false,
-            ai_clis: detect::ai_cli_catalog(),
+            ai_clis: detect::ai_cli_catalog(&[]),
             ai_scan: None,
             ai_scan_enabled: true,
             ai_args_editing: None,
             ai_args_draft: String::new(),
+            ai_add_draft: (String::new(), String::new()),
+            ai_add_open: false,
+            ai_add_error: None,
         }
     }
 
@@ -118,13 +127,20 @@ impl TermApp {
     }
 
     fn start_ai_scan(&mut self, waker: Waker) {
+        let custom: Vec<(String, String)> = self
+            .store
+            .ai_custom
+            .iter()
+            .map(|ai| (ai.name.clone(), ai.bin.clone()))
+            .collect();
         let (sender, receiver) = std::sync::mpsc::channel();
+        let scanned = custom.clone();
         std::thread::spawn(move || {
-            let result = detect::scan_ai_clis();
+            let result = detect::scan_ai_clis(&scanned);
             let _ = sender.send(result);
             waker.wake();
         });
-        self.ai_clis = detect::ai_cli_catalog();
+        self.ai_clis = detect::ai_cli_catalog(&custom);
         self.ai_scan = Some(receiver);
     }
 
@@ -399,6 +415,33 @@ impl TermApp {
         }
     }
 
+    /// Adds the CLI typed in the "add AI CLI" dialog, if its name is new and its
+    /// binary is on PATH; the dialog stays open with an error otherwise.
+    fn add_ai_cli(&mut self, ui: &mut Ui<'_>) {
+        let name = self.ai_add_draft.0.trim().to_string();
+        let bin = self.ai_add_draft.1.trim().to_string();
+        if name.is_empty() || bin.is_empty() {
+            self.ai_add_error = Some("名称和可执行文件都不能为空".into());
+            return;
+        }
+        if self.ai_clis.iter().any(|cli| cli.bin == bin)
+            || self.store.ai_custom.iter().any(|ai| ai.bin == bin)
+        {
+            self.ai_add_error = Some(format!("{bin} 已经在列表里"));
+            return;
+        }
+        if !detect::find_ai_cli(&bin) {
+            self.ai_add_error = Some(format!("在 PATH 中找不到 {bin}"));
+            return;
+        }
+        self.store.ai_custom.push(CustomAi { name, bin });
+        self.save_store();
+        self.ai_add_open = false;
+        self.ai_add_error = None;
+        ui.close_dialog("ai-add");
+        self.start_ai_scan(ui.waker());
+    }
+
     fn copy_selection(&mut self, ui: &mut Ui<'_>) {
         let text = self
             .active_tab
@@ -668,59 +711,75 @@ impl TermApp {
         let mut ai_edit: Option<String> = None;
         let mut edit: Option<(usize, usize)> = None;
         let mut delete: Option<(usize, usize)> = None;
+        let mut ai_remove: Option<String> = None;
+        let mut add_ai = false;
 
         ui.scroll().fill().px(6).pb(8).children(|ui| {
-            if saved.is_empty() && detected.is_empty() && ai_clis.is_empty() {
-                ui.empty("没有命令")
-                    .icon(IconName::Play)
-                    .description("选中项目后会自动检测可运行的命令");
-                return;
-            }
-            ui.collapsible("项目命令").default_open(true).children(|ui| {
-                if saved.is_empty() && detected.is_empty() {
-                    ui.text("没有项目命令").text_sm().muted().mx(10);
-                }
-                let project = self.active_project_index().unwrap_or(0);
-                for (index, cmd) in saved.iter().enumerate() {
-                    let action = command_row(ui, &cmd.name, &cmd.command, "保存", true);
-                    match action {
-                        Some(RowAction::Run) => {
-                            run = Some((cmd.name.clone(), cmd.command.clone(), cmd.cwd.clone()));
-                        }
-                        Some(RowAction::Edit) => edit = Some((project, index)),
-                        Some(RowAction::Delete) => delete = Some((project, index)),
-                        None => {}
-                    }
-                }
-                for cmd in &detected {
-                    if command_row(ui, &cmd.name, &cmd.command, cmd.source, false).is_some() {
-                        run = Some((cmd.name.clone(), cmd.command.clone(), None));
-                    }
-                }
-            });
-            ui.collapsible("AI CLI")
+            ui.collapsible("项目命令")
                 .default_open(true)
                 .children(|ui| {
-                    if ai_clis.is_empty() {
-                        ui.text("没有可用的 AI CLI").text_sm().muted().mx(10);
-                        return;
+                    if saved.is_empty() && detected.is_empty() {
+                        ui.text("没有项目命令").text_sm().muted().mx(10);
                     }
-                    let installed = ai_clis.iter().filter(|cli| cli.installed).count();
-                    ui.sidebar_label(format!("{installed} 可用"));
-                    for cli in &ai_clis {
-                        let args = self
-                            .store
-                            .ai_args
-                            .get(cli.bin)
-                            .map(String::as_str)
-                            .unwrap_or("");
-                        match ai_cli_row(ui, cli, args, scanning) {
-                            Some(AiAction::Run) => ai_run = Some(cli.bin.to_string()),
-                            Some(AiAction::Edit) => ai_edit = Some(cli.bin.to_string()),
+                    let project = self.active_project_index().unwrap_or(0);
+                    for (index, cmd) in saved.iter().enumerate() {
+                        let action = command_row(ui, &cmd.name, &cmd.command, "保存", true);
+                        match action {
+                            Some(RowAction::Run) => {
+                                run =
+                                    Some((cmd.name.clone(), cmd.command.clone(), cmd.cwd.clone()));
+                            }
+                            Some(RowAction::Edit) => edit = Some((project, index)),
+                            Some(RowAction::Delete) => delete = Some((project, index)),
                             None => {}
                         }
                     }
+                    for cmd in &detected {
+                        if command_row(ui, &cmd.name, &cmd.command, cmd.source, false).is_some() {
+                            run = Some((cmd.name.clone(), cmd.command.clone(), None));
+                        }
+                    }
                 });
+            ui.collapsible("AI CLI").default_open(true).children(|ui| {
+                // Only what is actually installed: a long list of "not installed"
+                // entries is noise, and anything missing can be added by hand.
+                let available: Vec<&AiCli> = ai_clis.iter().filter(|cli| cli.installed).collect();
+                if available.is_empty() {
+                    ui.text(if scanning {
+                        "检测中…"
+                    } else {
+                        "没有检测到 AI CLI"
+                    })
+                    .text_sm()
+                    .muted()
+                    .mx(10);
+                } else {
+                    ui.sidebar_label(format!("{} 可用", available.len()));
+                }
+                for cli in available {
+                    let args = self
+                        .store
+                        .ai_args
+                        .get(&cli.bin)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    match ai_cli_row(ui, cli, args, scanning) {
+                        Some(AiAction::Run) => ai_run = Some(cli.bin.clone()),
+                        Some(AiAction::Edit) => ai_edit = Some(cli.bin.clone()),
+                        Some(AiAction::Remove) => ai_remove = Some(cli.bin.clone()),
+                        None => {}
+                    }
+                }
+                if ui
+                    .button("添加 AI CLI…")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Plus)
+                    .clicked()
+                {
+                    add_ai = true;
+                }
+            });
         });
 
         if let Some((project, index)) = edit {
@@ -754,6 +813,19 @@ impl TermApp {
             self.ai_args_draft = self.store.ai_args.get(&bin).cloned().unwrap_or_default();
             self.ai_args_editing = Some(bin);
             ui.open_dialog("ai-args");
+        }
+        if let Some(bin) = ai_remove {
+            self.store.ai_custom.retain(|ai| ai.bin != bin);
+            self.store.ai_args.remove(&bin);
+            self.save_store();
+            self.detected_for = None;
+            self.start_ai_scan(ui.waker());
+        }
+        if add_ai {
+            self.ai_add_draft = (String::new(), String::new());
+            self.ai_add_error = None;
+            self.ai_add_open = true;
+            ui.open_dialog("ai-add");
         }
     }
 
@@ -1069,8 +1141,8 @@ impl TermApp {
                 .ai_clis
                 .iter()
                 .find(|cli| cli.bin == bin)
-                .map(|cli| cli.name)
-                .unwrap_or(bin.as_str())
+                .map(|cli| cli.name.clone())
+                .unwrap_or_else(|| bin.clone())
                 .to_string();
             let mut done = false;
             ui.dialog("ai-args")
@@ -1108,6 +1180,42 @@ impl TermApp {
                 if done {
                     ui.close_dialog("ai-args");
                 }
+            }
+        }
+
+        if self.ai_add_open {
+            let mut done = false;
+            ui.dialog("ai-add").title("添加 AI CLI").children(|ui| {
+                ui.text("填写显示名称和可执行文件名（在 PATH 中查找）。")
+                    .text_sm()
+                    .muted();
+                let mut name = std::mem::take(&mut self.ai_add_draft.0);
+                let mut bin = std::mem::take(&mut self.ai_add_draft.1);
+                ui.text_input(&mut name).placeholder("名称，如 My Agent");
+                let submitted = ui
+                    .text_input(&mut bin)
+                    .placeholder("可执行文件，如 my-agent")
+                    .mono()
+                    .submitted();
+                self.ai_add_draft = (name, bin);
+                if let Some(error) = &self.ai_add_error {
+                    let error = error.clone();
+                    let danger = ui.theme().danger;
+                    ui.text(error).text_sm().text_color(danger);
+                }
+                ui.row().gap(8).justify_end().children(|ui| {
+                    if ui.button("取消").clicked() {
+                        done = true;
+                    }
+                    if ui.button("添加").primary().clicked() || submitted {
+                        self.add_ai_cli(ui);
+                    }
+                });
+            });
+            if done || ui.dialog_dismissed("ai-add") {
+                self.ai_add_open = false;
+                self.ai_add_error = None;
+                ui.close_dialog("ai-add");
             }
         }
 
@@ -1221,6 +1329,8 @@ fn command_row(
 enum AiAction {
     Run,
     Edit,
+    /// For a user-added CLI: forget it.
+    Remove,
 }
 
 /// A row of the AI CLI catalog: installed ones run on click, others are
@@ -1258,7 +1368,7 @@ fn ai_cli_row(ui: &mut Ui<'_>, cli: &AiCli, args: &str, scanning: bool) -> Optio
                 } else {
                     theme.muted_foreground
                 };
-                ui.text(cli.name)
+                ui.text(&cli.name)
                     .text_sm()
                     .text_color(name_color)
                     .truncate();
@@ -1282,6 +1392,17 @@ fn ai_cli_row(ui: &mut Ui<'_>, cli: &AiCli, args: &str, scanning: bool) -> Optio
                     .clicked()
                 {
                     action = Some(AiAction::Edit);
+                }
+                if cli.custom
+                    && ui
+                        .button("")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Trash)
+                        .tooltip("移除")
+                        .clicked()
+                {
+                    action = Some(AiAction::Remove);
                 }
             } else if scanning {
                 ui.text("检测中…").text_sm().muted();
