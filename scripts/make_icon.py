@@ -128,7 +128,9 @@ def ico(sizes):
 
 def main():
     ASSETS.mkdir(parents=True, exist_ok=True)
-    (ASSETS / "icon.png").write_bytes(png(256, render(256)))
+    # 512 is the largest size the icon set needs half of, and plenty for a
+    # window icon; the ICO renders its own small sizes.
+    (ASSETS / "icon.png").write_bytes(png(512, render(512, supersample=3)))
     (ASSETS / "icon.ico").write_bytes(ico([16, 24, 32, 48, 64, 128, 256]))
     print(f"wrote {ASSETS / 'icon.png'} and {ASSETS / 'icon.ico'}")
 

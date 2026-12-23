@@ -10,20 +10,18 @@ permissions:
 
 jobs:
   build:
-    name: ${{ matrix.target }}
+    name: ${{ matrix.package }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-apple-darwin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            package: linux-x64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            package: windows-x64
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -41,22 +39,28 @@ jobs:
           key: ${{ matrix.target }}
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
-      - name: Stage binary
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
         shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
         run: |
+          version="${GITHUB_REF_NAME#v}"
           mkdir -p dist
-          bin="target/${TARGET}/release/terminal"
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            cp "${bin}.exe" "dist/terminal-${TARGET}.exe"
-          else
-            cp "${bin}" "dist/terminal-${TARGET}"
-          fi
+          cp "target/${{ matrix.target }}/release/terminal" dist/terminal
+          tar -czf "Terminal-${version}-${{ matrix.package }}.tar.gz" -C dist terminal
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/terminal.exe" "dist/terminal.exe"
+          Compress-Archive -Path "dist/terminal.exe" -DestinationPath "Terminal-$version-${{ matrix.package }}.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: terminal-${{ matrix.target }}
-          path: dist/*
+          name: package-${{ matrix.package }}
+          path: |
+            Terminal-*.zip
+            Terminal-*.tar.gz
 
   publish:
     needs: build

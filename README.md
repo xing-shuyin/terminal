@@ -31,13 +31,30 @@
   扫描用的是登录 shell 的 `PATH`（Windows 用系统 PATH），所以 fnm / nvm / Homebrew 装的也能找到。
 - 项目与命令保存为 JSON，跨启动保留。
 
+## 下载与安装
+
+安装包按平台命名（`<版本>` 是 tag 去掉 `v`）：
+
+| 平台 | 文件 | 使用方式 |
+|---|---|---|
+| macOS（仅 Apple Silicon） | `Terminal-<版本>-macos-arm64.zip` | 解压得到 `Terminal.app`，拖进「应用程序」后打开 |
+| Windows 10+ x64 | `Terminal-<版本>-windows-x64.zip` | 解压后运行 `terminal.exe` |
+| Linux x64（glibc 2.28+） | `Terminal-<版本>-linux-x64.tar.gz` | `tar -xzf …` 后运行 `terminal` |
+
+macOS 包没有 Apple Developer ID 公证，首次打开可能被 Gatekeeper 拦下：右键 `Terminal.app` → 打开，
+或执行 `xattr -dr com.apple.quarantine Terminal.app`。
+
+macOS 包在本机用 `scripts/package_macos.sh` 打包（GitHub 的 macOS runner 经常不可用）：脚本构建
+`Terminal.app`、生成图标、ad-hoc 签名并压缩；加 `--upload` 会直接传到 `v<版本>` 的 Release。
+Windows / Linux 包由 GitHub Actions 在推送 tag 时自动构建发布。
+
 ## 运行
 
 ```bash
 cargo run --release
 ```
 
-需要 Rust 1.89+。CPUI 支持 macOS 13+、Windows 10+、Linux（glibc 2.28+），本项目主要在 macOS 上验证。
+需要 Rust 1.89+。CPUI 支持 macOS 13+、Windows 10+、Linux（glibc 2.28+）；macOS 只打包 Apple Silicon。
 
 代码本身按跨平台写的：PTY 用 portable-pty（Windows 走 ConPTY），终端解析用纯 Rust 的 vt100，
 路径全部是 `PathBuf`。平台差异集中在几处：登录 shell 的 PATH 只在 Unix 上获取（Windows 用进程
@@ -74,7 +91,8 @@ macOS arm64 release 构建的实测值：
 
 | 指标 | 数值 |
 |---|---|
-| 可执行文件 | 6.4 MB（无内置字体或资源，打成 .app 后基本不变） |
+| 可执行文件 | 6.4 MB（无内置字体，只嵌了图标） |
+| macOS 安装包 | `Terminal.app` 压缩后 2.6 MB |
 | 空闲内存（一个终端标签，1200×760 窗口） | 约 90 MB RSS（多次实测 88–96 MB） |
 
 内存主要花在 CPUI 的窗口缓冲（Retina 2× 像素）、字体与字形缓存，以及每个终端标签的
@@ -93,6 +111,8 @@ vt100 回滚缓冲（1 万行）。CPUI 自身的基准是 800×600 空闲窗口
 | `src/palette.rs` | ANSI 16 色 / xterm 256 色与深浅色主题 |
 | `src/detect.rs` | 从项目文件检测可运行命令 |
 | `src/project.rs` | 项目 / 命令数据模型与 JSON 持久化 |
+| `scripts/make_icon.py` | 生成 `assets/icon.png` 与 `assets/icon.ico` |
+| `scripts/package_macos.sh` | 打包、签名并压缩 macOS 的 `Terminal.app` |
 
 ## 测试
 
