@@ -1,0 +1,305 @@
+//! Turns CPUI key presses into the bytes a PTY expects: control characters,
+//! escape sequences for the arrows and function keys, and meta (Option) input.
+
+use cpui::{Key, KeyCode, Mods, Shortcut};
+
+#[derive(Default, Debug)]
+pub struct Encoded {
+    pub bytes: Vec<u8>,
+    /// The user asked to copy the selection (Command + C).
+    pub copy: bool,
+}
+
+fn is_apple() -> bool {
+    cfg!(any(target_os = "macos", target_os = "ios"))
+}
+
+fn modifier(m: Mods) -> u8 {
+    1 + u8::from(m.shift) + 2 * u8::from(m.alt) + 4 * u8::from(m.ctrl)
+}
+
+fn csi(bytes: &mut Vec<u8>, params: &str, last: char) {
+    bytes.extend_from_slice(b"\x1b[");
+    bytes.extend_from_slice(params.as_bytes());
+    let mut buf = [0u8; 4];
+    bytes.extend_from_slice(last.encode_utf8(&mut buf).as_bytes());
+}
+
+/// Encodes the frame's key presses and text.
+///
+/// Plain characters travel through `text`; shortcuts are handled here so that
+/// Control and Option keep their terminal meaning, which a text input would
+/// otherwise consume.
+pub fn encode(shortcuts: &[Shortcut], text: &str, has_selection: bool) -> Encoded {
+    let mut out = Encoded::default();
+
+    // Option + character is meta input: send ESC and the character, and drop
+    // the composed character the platform would have produced as text.
+    let meta_char = shortcuts
+        .iter()
+        .any(|s| s.mods.alt && matches!(s.key, KeyCode::Char(_)));
+    let ctrl_space = shortcuts
+        .iter()
+        .any(|s| s.mods.ctrl && matches!(s.key, KeyCode::Char(' ')));
+    if !meta_char && !ctrl_space {
+        out.bytes.extend_from_slice(text.as_bytes());
+    }
+
+    for shortcut in shortcuts {
+        let Mods {
+            cmd,
+            ctrl,
+            alt,
+            shift,
+        } = shortcut.mods;
+        match shortcut.key {
+            KeyCode::Char(c) => {
+                if cmd {
+                    // Command belongs to the app. Command + C copies a
+                    // selection; other Command keys are app actions or paste,
+                    // whose text arrives as text.
+                    if c == 'c' && has_selection {
+                        out.copy = true;
+                    }
+                } else if ctrl {
+                    if !is_apple() && shift && c == 'c' {
+                        out.copy = has_selection;
+                    } else if let Some(byte) = control_byte(c) {
+                        out.bytes.push(byte);
+                    }
+                } else if alt {
+                    out.bytes.push(0x1b);
+                    let mut buf = [0u8; 4];
+                    out.bytes
+                        .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                }
+                // Plain and shifted characters come with the text.
+            }
+            KeyCode::Named(key) => {
+                if cmd {
+                    continue;
+                }
+                if let Some(bytes) = named(key, shortcut.mods) {
+                    out.bytes.extend_from_slice(&bytes);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn control_byte(c: char) -> Option<u8> {
+    match c {
+        '@' | '`' | ' ' => Some(0x00),
+        'a'..='z' => Some(c as u8 - b'a' + 1),
+        'A'..='Z' => Some(c as u8 - b'A' + 1),
+        '[' => Some(0x1b),
+        '\\' => Some(0x1c),
+        ']' => Some(0x1d),
+        '^' => Some(0x1e),
+        '_' => Some(0x1f),
+        '?' => Some(0x7f),
+        _ => None,
+    }
+}
+
+fn named(key: Key, m: Mods) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let param = modifier(m);
+    let modified = param > 1;
+    match key {
+        Key::Enter => {
+            if m.alt {
+                bytes.extend_from_slice(b"\x1b\r");
+            } else {
+                bytes.push(b'\r');
+            }
+        }
+        Key::Tab => {
+            if m.shift {
+                bytes.extend_from_slice(b"\x1b[Z");
+            } else {
+                bytes.push(b'\t');
+            }
+        }
+        Key::Backspace => {
+            if m.ctrl {
+                bytes.push(0x17);
+            } else if m.alt {
+                bytes.extend_from_slice(b"\x1b\x7f");
+            } else {
+                bytes.push(0x7f);
+            }
+        }
+        Key::Escape => bytes.push(0x1b),
+        Key::Space => {
+            if m.ctrl {
+                bytes.push(0x00);
+            } else if m.alt {
+                bytes.extend_from_slice(b"\x1b ");
+            } else {
+                // Plain space comes with the text.
+                return None;
+            }
+        }
+        Key::Left | Key::Right if (m.ctrl || m.alt) && !m.shift => {
+            // Readline's word movement, understood by most shells.
+            bytes.extend_from_slice(if key == Key::Left { b"\x1bb" } else { b"\x1bf" });
+        }
+        Key::Left | Key::Right | Key::Up | Key::Down => {
+            let last = match key {
+                Key::Up => 'A',
+                Key::Down => 'B',
+                Key::Right => 'C',
+                _ => 'D',
+            };
+            csi_mod(&mut bytes, param, last);
+        }
+        Key::Home | Key::End => {
+            let last = if key == Key::Home { 'H' } else { 'F' };
+            csi_mod(&mut bytes, param, last);
+        }
+        Key::PageUp => csi_tilde(&mut bytes, 5, param),
+        Key::PageDown => csi_tilde(&mut bytes, 6, param),
+        Key::Insert => csi_tilde(&mut bytes, 2, param),
+        Key::Delete => csi_tilde(&mut bytes, 3, param),
+        Key::F1
+        | Key::F2
+        | Key::F3
+        | Key::F4
+        | Key::F5
+        | Key::F6
+        | Key::F7
+        | Key::F8
+        | Key::F9
+        | Key::F10
+        | Key::F11
+        | Key::F12 => {
+            let n = match key {
+                Key::F1 => 1,
+                Key::F2 => 2,
+                Key::F3 => 3,
+                Key::F4 => 4,
+                Key::F5 => 5,
+                Key::F6 => 6,
+                Key::F7 => 7,
+                Key::F8 => 8,
+                Key::F9 => 9,
+                Key::F10 => 10,
+                Key::F11 => 11,
+                _ => 12,
+            };
+            if n <= 4 {
+                if modified {
+                    csi(&mut bytes, &format!("1;{param}"), char::from(b'P' + n - 1));
+                } else {
+                    bytes.extend_from_slice(b"\x1bO");
+                    bytes.push(b'P' + n - 1);
+                }
+            } else {
+                let code = match n {
+                    5 => 15,
+                    6 => 17,
+                    7 => 18,
+                    8 => 19,
+                    9 => 20,
+                    10 => 21,
+                    11 => 23,
+                    _ => 24,
+                };
+                csi_tilde(&mut bytes, code, param);
+            }
+        }
+        _ => return None,
+    }
+    Some(bytes)
+}
+
+fn csi_mod(bytes: &mut Vec<u8>, param: u8, last: char) {
+    if param <= 1 {
+        csi(bytes, "", last);
+    } else {
+        csi(bytes, &format!("1;{param}"), last);
+    }
+}
+
+fn csi_tilde(bytes: &mut Vec<u8>, code: u8, param: u8) {
+    if param <= 1 {
+        csi(bytes, &code.to_string(), '~');
+    } else {
+        csi(bytes, &format!("{code};{param}"), '~');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shortcut(mods: Mods, key: KeyCode) -> Shortcut {
+        Shortcut { mods, key }
+    }
+
+    #[test]
+    fn typed_text_goes_through() {
+        let out = encode(
+            &[shortcut(Mods::default(), KeyCode::Char('l'))],
+            "ls",
+            false,
+        );
+        assert_eq!(out.bytes, b"ls");
+    }
+
+    #[test]
+    fn control_and_meta() {
+        let ctrl_c = shortcut(
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+            KeyCode::Char('c'),
+        );
+        assert_eq!(encode(&[ctrl_c], "", false).bytes, vec![3]);
+        let alt_b = shortcut(
+            Mods {
+                alt: true,
+                ..Mods::default()
+            },
+            KeyCode::Char('b'),
+        );
+        assert_eq!(
+            encode(&[alt_b], "∫", false).bytes,
+            b"\x1bb",
+            "the composed text is dropped"
+        );
+    }
+
+    #[test]
+    fn named_keys() {
+        let plain = |key| shortcut(Mods::default(), KeyCode::Named(key));
+        assert_eq!(encode(&[plain(Key::Up)], "", false).bytes, b"\x1b[A");
+        assert_eq!(encode(&[plain(Key::Enter)], "", false).bytes, b"\r");
+        assert_eq!(encode(&[plain(Key::PageDown)], "", false).bytes, b"\x1b[6~");
+        let ctrl_left = shortcut(
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+            KeyCode::Named(Key::Left),
+        );
+        assert_eq!(encode(&[ctrl_left], "", false).bytes, b"\x1bb");
+    }
+
+    #[test]
+    fn command_c_copies_only_with_a_selection() {
+        let cmd_c = shortcut(
+            Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+            KeyCode::Char('c'),
+        );
+        assert!(encode(&[cmd_c], "", true).copy);
+        assert!(!encode(&[cmd_c], "", false).copy);
+        assert!(encode(&[cmd_c], "", true).bytes.is_empty());
+    }
+}

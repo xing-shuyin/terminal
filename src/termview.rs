@@ -1,0 +1,585 @@
+//! A terminal tab: the PTY session plus its viewport (scrollback, selection)
+//! drawn with a CPUI canvas.
+
+use std::path::PathBuf;
+
+use cpui::{Font, Key, Rect, Sizing, Ui, Waker};
+
+use crate::keys;
+use crate::palette::Palette;
+use crate::session::Session;
+
+/// Inner padding of the terminal surface, in logical pixels.
+const MARGIN: f32 = 8.0;
+const PAD_X: f32 = 12.0;
+const PAD_Y: f32 = 10.0;
+const ORIGIN_X: f32 = MARGIN + PAD_X;
+const ORIGIN_Y: f32 = MARGIN + PAD_Y;
+const CARD_RADIUS: f32 = 10.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+pub struct CellPos {
+    pub row: u16,
+    pub col: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Selection {
+    pub start: CellPos,
+    pub end: CellPos,
+}
+
+impl Selection {
+    fn ordered(self) -> (CellPos, CellPos) {
+        if (self.start.row, self.start.col) <= (self.end.row, self.end.col) {
+            (self.start, self.end)
+        } else {
+            (self.end, self.start)
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct TermOutcome {
+    pub restart: bool,
+    pub close: bool,
+}
+
+pub struct TermTab {
+    pub id: u64,
+    pub title: String,
+    pub cwd: PathBuf,
+    pub command: Option<String>,
+    pub session: Option<Session>,
+    pub spawn_error: Option<String>,
+    /// `None` while it runs; `Some(code)` once it exited.
+    pub exit: Option<Option<i32>>,
+    pub scroll: usize,
+    pub selection: Option<Selection>,
+    pub selection_text: String,
+    anchor: Option<CellPos>,
+    pub focus_requested: bool,
+    pub font_size: f32,
+    focused_last: bool,
+}
+
+impl TermTab {
+    pub fn new(
+        id: u64,
+        title: impl Into<String>,
+        cwd: PathBuf,
+        command: Option<String>,
+        waker: Waker,
+    ) -> TermTab {
+        let mut tab = TermTab {
+            id,
+            title: title.into(),
+            cwd,
+            command,
+            session: None,
+            spawn_error: None,
+            exit: None,
+            scroll: 0,
+            selection: None,
+            selection_text: String::new(),
+            anchor: None,
+            focus_requested: true,
+            font_size: 13.0,
+            focused_last: false,
+        };
+        tab.start(waker);
+        tab
+    }
+
+    fn start(&mut self, waker: Waker) {
+        self.session = None;
+        self.spawn_error = None;
+        self.exit = None;
+        match Session::spawn(waker, &self.cwd, self.command.as_deref(), 24, 80) {
+            Ok(session) => self.session = Some(session),
+            Err(error) => self.spawn_error = Some(error),
+        }
+    }
+
+    pub fn restart(&mut self, waker: Waker) {
+        self.scroll = 0;
+        self.selection = None;
+        self.selection_text.clear();
+        self.anchor = None;
+        self.start(waker);
+    }
+
+    pub fn poll(&mut self) {
+        if self.exit.is_none()
+            && let Some(code) = self.session.as_mut().and_then(Session::poll_exit)
+        {
+            self.exit = Some(code);
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        self.session.as_ref().is_some_and(Session::running)
+    }
+
+    pub fn screen_size(&self) -> Option<(u16, u16)> {
+        self.session.as_ref().and_then(Session::screen_size)
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) {
+        if let Some(session) = &mut self.session {
+            session.write(bytes);
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui<'_>) -> TermOutcome {
+        let mut outcome = TermOutcome::default();
+        let theme = ui.theme();
+        let palette = Palette::for_theme(&theme);
+        let font = Font::mono(self.font_size);
+        let metrics = ui.font_system().metrics(font);
+        let cell_w = metrics.cell.max(1.0);
+        let line_h = (metrics.ascent + metrics.descent).ceil().max(1.0);
+
+        if let Some(session) = &self.session {
+            self.scroll = session.set_scrollback(self.scroll);
+        }
+        let scroll = self.scroll;
+        let selection = self.selection;
+        let focused_last = self.focused_last;
+        let mut cursor_at: Option<(u16, u16)> = None;
+
+        let response = ui
+            .canvas(Sizing::FILL, Sizing::FILL)
+            .ime()
+            .keys(&[Key::Tab, Key::Escape, Key::PageUp, Key::PageDown])
+            .aria_label("终端")
+            .paint(|p| {
+                let (w, h) = p.size();
+                p.rect(Rect::new(0.0, 0.0, w, h), theme.background);
+                let card = Rect::new(
+                    MARGIN,
+                    MARGIN,
+                    (w - 2.0 * MARGIN).max(0.0),
+                    (h - 2.0 * MARGIN).max(0.0),
+                );
+                p.rounded(card, CARD_RADIUS, theme.border);
+                p.rounded(
+                    Rect::new(card.x + 1.0, card.y + 1.0, card.w - 2.0, card.h - 2.0),
+                    CARD_RADIUS - 1.0,
+                    palette.bg,
+                );
+                p.opaque();
+                let cols = (((w - 2.0 * ORIGIN_X) / cell_w).floor() as u16).max(1);
+                let rows = (((h - 2.0 * ORIGIN_Y) / line_h).floor() as u16).max(1);
+                let Some(session) = &self.session else {
+                    let message = self.spawn_error.as_deref().unwrap_or("终端尚未启动");
+                    p.text(Font::ui(13.0), (ORIGIN_X, ORIGIN_Y), message, palette.fg);
+                    return;
+                };
+                session.with_parser(|parser| {
+                    let screen = parser.screen();
+                    cursor_at = Some(screen.cursor_position());
+                    let grid = Grid {
+                        font,
+                        cell_w,
+                        line_h,
+                        origin: (ORIGIN_X, ORIGIN_Y),
+                    };
+                    if let Some(sel) = selection {
+                        draw_selection(p, sel, &palette, grid, cols);
+                    }
+                    draw_rows(p, screen, &palette, grid, cols, rows);
+                    if scroll == 0 {
+                        draw_cursor(p, screen, &palette, grid, focused_last);
+                    }
+                    if scroll > 0 {
+                        let label = format!("↑ {scroll} 行 · 键入回到最新");
+                        let label_font = Font::ui(11.0);
+                        let width = p.measure(label_font, &label);
+                        p.text(
+                            label_font,
+                            (w - width - ORIGIN_X, MARGIN + 4.0),
+                            &label,
+                            palette.fg,
+                        );
+                    }
+                });
+            });
+
+        let rect = response.rect();
+        let cols = (((rect.w - 2.0 * ORIGIN_X) / cell_w).floor() as u16).max(1);
+        let rows = (((rect.h - 2.0 * ORIGIN_Y) / line_h).floor() as u16).max(1);
+        if let Some(session) = &mut self.session {
+            session.resize(rows, cols);
+        }
+
+        if self.focus_requested {
+            ui.focus(&response);
+            self.focus_requested = false;
+        }
+        self.focused_last = response.focused();
+
+        if response.focused() {
+            let text = ui
+                .ime_on(&response)
+                .map(|ime| ime.text().to_string())
+                .unwrap_or_default();
+            let shortcuts = ui.input().shortcuts.clone();
+            let encoded = keys::encode(&shortcuts, &text, !self.selection_text.is_empty());
+            if encoded.copy {
+                let copy = self.selection_text.clone();
+                if !copy.is_empty() {
+                    ui.copy_text(&copy);
+                }
+            }
+            self.write(&encoded.bytes);
+            if !encoded.bytes.is_empty() {
+                self.scroll = 0;
+                self.selection = None;
+                self.selection_text.clear();
+                if let Some(session) = &self.session {
+                    session.set_scrollback(0);
+                }
+            }
+            if let (Some((row, col)), 0) = (cursor_at, scroll) {
+                ui.set_ime_caret(
+                    &response,
+                    Rect::new(
+                        ORIGIN_X + f32::from(col) * cell_w,
+                        ORIGIN_Y + f32::from(row) * line_h,
+                        cell_w,
+                        line_h,
+                    ),
+                );
+            }
+        }
+
+        let (pointer, pressed, down) = {
+            let input = ui.input();
+            (input.pointer, input.pressed, input.down)
+        };
+        if response.hovered()
+            && pressed
+            && let Some(cell) = cell_at(rect, pointer, cell_w, line_h, cols, rows)
+        {
+            self.anchor = Some(cell);
+            self.selection = Some(Selection {
+                start: cell,
+                end: cell,
+            });
+        }
+        if let Some(anchor) = self.anchor
+            && down
+            && let Some(cell) = cell_at_clamped(rect, pointer, cell_w, line_h, cols, rows)
+        {
+            self.selection = Some(Selection {
+                start: anchor,
+                end: cell,
+            });
+        }
+        if self.anchor.is_some() && !down {
+            self.anchor = None;
+            if let Some(sel) = self.selection
+                && sel.start == sel.end
+            {
+                self.selection = None;
+            }
+        }
+        self.selection_text = match (self.selection, &self.session) {
+            (Some(sel), Some(session)) => session
+                .with_parser(|parser| selection_text(parser.screen(), sel, cols))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+
+        let wheel = ui.input().scroll;
+        if response.hovered() && wheel != 0.0 {
+            let lines = (wheel / line_h).round() as i64;
+            if lines != 0 {
+                let target = (self.scroll as i64 - lines).max(0) as usize;
+                self.scroll = self
+                    .session
+                    .as_ref()
+                    .map(|s| s.set_scrollback(target))
+                    .unwrap_or(0);
+                self.selection = None;
+                self.selection_text.clear();
+            }
+        }
+
+        let target = response;
+        let mut restart = false;
+        let mut close = false;
+        ui.context_menu(&target).children(|ui| {
+            let has_selection = !self.selection_text.is_empty();
+            if ui.menu_item("复制").disabled(!has_selection).clicked() {
+                let text = self.selection_text.clone();
+                ui.copy_text(&text);
+            }
+            if ui.menu_item("粘贴").clicked()
+                && let Some(text) = ui.clipboard_text()
+            {
+                self.write(text.as_bytes());
+            }
+            if ui.menu_item("全选屏幕").clicked() {
+                self.selection = Some(Selection {
+                    start: CellPos { row: 0, col: 0 },
+                    end: CellPos {
+                        row: rows.saturating_sub(1),
+                        col: cols.saturating_sub(1),
+                    },
+                });
+            }
+            if ui.menu_item("清屏").clicked() {
+                self.write(b"\x0c");
+                self.scroll = 0;
+                if let Some(session) = &self.session {
+                    session.set_scrollback(0);
+                }
+            }
+            ui.menu_separator();
+            if ui.menu_item("重启终端").clicked() {
+                restart = true;
+            }
+            if ui.menu_item("关闭终端").clicked() {
+                close = true;
+            }
+        });
+        outcome.restart = restart;
+        outcome.close = close;
+        outcome
+    }
+}
+
+fn cell_at(
+    rect: Rect,
+    pointer: Option<(f32, f32)>,
+    cell_w: f32,
+    line_h: f32,
+    cols: u16,
+    rows: u16,
+) -> Option<CellPos> {
+    let (x, y) = pointer?;
+    let cx = ((x - rect.x - ORIGIN_X) / cell_w).floor();
+    let cy = ((y - rect.y - ORIGIN_Y) / line_h).floor();
+    if cx < 0.0 || cy < 0.0 || cx >= f32::from(cols) || cy >= f32::from(rows) {
+        return None;
+    }
+    Some(CellPos {
+        row: cy as u16,
+        col: cx as u16,
+    })
+}
+
+fn cell_at_clamped(
+    rect: Rect,
+    pointer: Option<(f32, f32)>,
+    cell_w: f32,
+    line_h: f32,
+    cols: u16,
+    rows: u16,
+) -> Option<CellPos> {
+    let (x, y) = pointer?;
+    let cx = ((x - rect.x - ORIGIN_X) / cell_w).floor();
+    let cy = ((y - rect.y - ORIGIN_Y) / line_h).floor();
+    Some(CellPos {
+        row: (cy.max(0.0) as u16).min(rows.saturating_sub(1)),
+        col: (cx.max(0.0) as u16).min(cols.saturating_sub(1)),
+    })
+}
+
+fn selection_text(screen: &vt100::Screen, sel: Selection, cols: u16) -> String {
+    let (a, b) = sel.ordered();
+    let mut out = String::new();
+    for row in a.row..=b.row {
+        let c0 = if row == a.row { a.col } else { 0 };
+        let c1 = if row == b.row {
+            b.col.min(cols.saturating_sub(1))
+        } else {
+            cols.saturating_sub(1)
+        };
+        let mut line = String::new();
+        for col in c0..=c1 {
+            if let Some(cell) = screen.cell(row, col)
+                && !cell.is_wide_continuation()
+            {
+                line.push_str(&cell.contents());
+            }
+        }
+        out.push_str(line.trim_end());
+        if row != b.row {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn draw_selection(
+    p: &mut cpui::Painter<'_>,
+    sel: Selection,
+    palette: &Palette,
+    grid: Grid,
+    cols: u16,
+) {
+    let (a, b) = sel.ordered();
+    for row in a.row..=b.row {
+        let c0 = if row == a.row { a.col } else { 0 };
+        let c1 = if row == b.row {
+            b.col.min(cols.saturating_sub(1))
+        } else {
+            cols.saturating_sub(1)
+        };
+        p.rect(
+            Rect::new(
+                grid.origin.0 + f32::from(c0) * grid.cell_w,
+                grid.origin.1 + f32::from(row) * grid.line_h,
+                f32::from(c1 - c0 + 1) * grid.cell_w,
+                grid.line_h,
+            ),
+            palette.selection,
+        );
+    }
+}
+
+/// The geometry of the character grid: font, cell size and where it starts.
+#[derive(Clone, Copy)]
+struct Grid {
+    font: Font,
+    cell_w: f32,
+    line_h: f32,
+    origin: (f32, f32),
+}
+
+fn draw_rows(
+    p: &mut cpui::Painter<'_>,
+    screen: &vt100::Screen,
+    palette: &Palette,
+    grid: Grid,
+    cols: u16,
+    rows: u16,
+) {
+    let Grid {
+        font,
+        cell_w,
+        line_h,
+        origin,
+    } = grid;
+    let (screen_rows, screen_cols) = screen.size();
+    let rows = rows.min(screen_rows);
+    let cols = cols.min(screen_cols);
+    for row in 0..rows {
+        let mut col = 0u16;
+        while col < cols {
+            let Some(first) = screen.cell(row, col) else {
+                col += 1;
+                continue;
+            };
+            if first.is_wide_continuation() {
+                col += 1;
+                continue;
+            }
+            let mut fg = palette.color(first.fgcolor(), palette.fg);
+            let mut bg = palette.color(first.bgcolor(), palette.bg);
+            if first.inverse() {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            let (bold, italic, underline) = (first.bold(), first.italic(), first.underline());
+            let start = col;
+            let mut text = String::new();
+            while col < cols {
+                let Some(cell) = screen.cell(row, col) else {
+                    break;
+                };
+                if cell.is_wide_continuation() {
+                    col += 1;
+                    continue;
+                }
+                let mut cell_fg = palette.color(cell.fgcolor(), palette.fg);
+                let mut cell_bg = palette.color(cell.bgcolor(), palette.bg);
+                if cell.inverse() {
+                    std::mem::swap(&mut cell_fg, &mut cell_bg);
+                }
+                if cell_fg != fg
+                    || cell_bg != bg
+                    || cell.bold() != bold
+                    || cell.italic() != italic
+                    || cell.underline() != underline
+                {
+                    break;
+                }
+                text.push_str(&cell.contents());
+                col += 1;
+            }
+            let width = f32::from(col - start) * cell_w;
+            let x = origin.0 + f32::from(start) * cell_w;
+            let y = origin.1 + f32::from(row) * line_h;
+            if bg != palette.bg {
+                p.rect(Rect::new(x, y, width, line_h), bg);
+            }
+            let mut run_font = font;
+            if bold {
+                run_font = run_font.bold();
+            }
+            if italic {
+                run_font = run_font.italic();
+            }
+            if underline {
+                p.rect(Rect::new(x, y + line_h - 1.0, width, 1.0), fg);
+            }
+            if !text.trim().is_empty() {
+                p.text(run_font, (x, y), &text, fg);
+            }
+            if col == start {
+                col += 1;
+            }
+        }
+    }
+}
+
+fn draw_cursor(
+    p: &mut cpui::Painter<'_>,
+    screen: &vt100::Screen,
+    palette: &Palette,
+    grid: Grid,
+    focused: bool,
+) {
+    let Grid {
+        font,
+        cell_w,
+        line_h,
+        origin,
+    } = grid;
+    if screen.hide_cursor() {
+        return;
+    }
+    let (row, col) = screen.cursor_position();
+    let (rows, cols) = screen.size();
+    if row >= rows || col >= cols {
+        return;
+    }
+    let x = origin.0 + f32::from(col) * cell_w;
+    let y = origin.1 + f32::from(row) * line_h;
+    let text = screen
+        .cell(row, col)
+        .map(|cell| cell.contents())
+        .unwrap_or_default();
+    if focused {
+        p.rect(Rect::new(x, y, cell_w, line_h), palette.cursor);
+        p.text(font, (x, y), &text, palette.bg);
+    } else {
+        p.line((x, y), (x + cell_w, y), 1.0, palette.cursor);
+        p.line(
+            (x, y + line_h),
+            (x + cell_w, y + line_h),
+            1.0,
+            palette.cursor,
+        );
+        p.line((x, y), (x, y + line_h), 1.0, palette.cursor);
+        p.line(
+            (x + cell_w, y),
+            (x + cell_w, y + line_h),
+            1.0,
+            palette.cursor,
+        );
+    }
+}
