@@ -52,7 +52,10 @@ PLIST
 # Developer ID it cannot be notarized, so a downloaded copy still needs
 # right-click > Open (or removing the quarantine attribute) the first time.
 codesign --force --deep --sign - "$app"
-ditto -c -k --keepParent "$app" "$zip"
+# Extended attributes and resource forks turn into AppleDouble "._" files in
+# the zip, which break the signature when it is unpacked by anything but
+# Archive Utility.
+ditto -c -k --keepParent --norsrc --noextattr "$app" "$zip"
 echo "$zip"
 
 if [ "${1:-}" = "--upload" ]; then
