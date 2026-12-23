@@ -169,8 +169,7 @@ impl TermTab {
                     palette.bg,
                 );
                 p.opaque();
-                let cols = (((w - 2.0 * ORIGIN_X) / cell_w).floor() as u16).max(1);
-                let rows = (((h - 2.0 * ORIGIN_Y) / line_h).floor() as u16).max(1);
+                let (rows, cols) = grid_dims(w, h, cell_w, line_h);
                 let Some(session) = &self.session else {
                     let message = self.spawn_error.as_deref().unwrap_or("终端尚未启动");
                     p.text(Font::ui(13.0), (ORIGIN_X, ORIGIN_Y), message, palette.fg);
@@ -207,9 +206,10 @@ impl TermTab {
             });
 
         let rect = response.rect();
-        let cols = (((rect.w - 2.0 * ORIGIN_X) / cell_w).floor() as u16).max(1);
-        let rows = (((rect.h - 2.0 * ORIGIN_Y) / line_h).floor() as u16).max(1);
-        if let Some(session) = &mut self.session {
+        let (rows, cols) = grid_dims(rect.w, rect.h, cell_w, line_h);
+        if let Some((rows, cols)) = resize_dims(rect.w, rect.h, cell_w, line_h)
+            && let Some(session) = &mut self.session
+        {
             session.resize(rows, cols);
         }
 
@@ -349,6 +349,30 @@ impl TermTab {
         outcome.close = close;
         outcome
     }
+}
+
+/// The character grid that fits in `w`×`h`, at least one cell each way.
+fn grid_dims(w: f32, h: f32, cell_w: f32, line_h: f32) -> (u16, u16) {
+    let cols = ((w - 2.0 * ORIGIN_X) / cell_w)
+        .floor()
+        .clamp(1.0, f32::from(u16::MAX));
+    let rows = ((h - 2.0 * ORIGIN_Y) / line_h)
+        .floor()
+        .clamp(1.0, f32::from(u16::MAX));
+    (rows as u16, cols as u16)
+}
+
+/// The size to give the PTY, or `None` while the canvas has no usable size.
+///
+/// A canvas that has not been laid out yet reports an empty rectangle; resizing
+/// the PTY to the one-row grid that yields makes the shell wrap in a grid where
+/// vt100 cannot scroll (it underflows), so wait for a real size instead.
+fn resize_dims(w: f32, h: f32, cell_w: f32, line_h: f32) -> Option<(u16, u16)> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let (rows, cols) = grid_dims(w, h, cell_w, line_h);
+    (rows >= 2 && cols >= 2).then_some((rows, cols))
 }
 
 fn cell_at(
@@ -581,5 +605,21 @@ fn draw_cursor(
             1.0,
             palette.cursor,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_collapsed_canvas_never_resizes_the_pty() {
+        assert_eq!(resize_dims(0.0, 0.0, 8.0, 16.0), None);
+        assert_eq!(
+            resize_dims(40.0, 20.0, 8.0, 16.0),
+            None,
+            "less than one row and column once the padding is taken"
+        );
+        assert_eq!(resize_dims(400.0, 300.0, 8.0, 16.0), Some((16, 45)));
     }
 }
