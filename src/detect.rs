@@ -39,6 +39,9 @@ pub struct AiCli {
     pub vendor: &'static str,
     pub installed: bool,
     pub version: Option<String>,
+    /// The executable found on PATH, so runs work even when the shell's own
+    /// PATH lacks its directory (as with fnm/nvm installs).
+    pub exe: Option<PathBuf>,
 }
 
 /// The AI CLIs looked for, in display order.
@@ -74,6 +77,7 @@ pub fn ai_cli_catalog() -> Vec<AiCli> {
             vendor,
             installed: false,
             version: None,
+            exe: None,
         })
         .collect()
 }
@@ -88,15 +92,21 @@ pub fn scan_ai_clis() -> Vec<AiCli> {
             if let Some(exe) = find_exe(&path, cli.bin) {
                 cli.installed = true;
                 cli.version = probe_version(&exe, &path);
+                cli.exe = Some(exe);
             }
             cli
         })
         .collect()
 }
 
-/// The PATH a terminal would have: the login shell's, so that tools installed
-/// by fnm, nvm or Homebrew are found even when the app was opened from Finder.
+/// The PATH a terminal would have: the login shell's on Unix, so that tools
+/// installed by fnm, nvm or Homebrew are found even when the app was opened
+/// from Finder; on Windows the registry's, which cmd can actually use.
 fn login_path() -> std::ffi::OsString {
+    #[cfg(windows)]
+    if let Some(path) = crate::shell_env::windows_path() {
+        return path;
+    }
     #[cfg(unix)]
     if let Ok(shell) = std::env::var("SHELL")
         && let Ok(out) = std::process::Command::new(shell)
@@ -113,16 +123,18 @@ fn login_path() -> std::ffi::OsString {
 
 fn find_exe(path: &std::ffi::OsStr, bin: &str) -> Option<PathBuf> {
     for dir in std::env::split_paths(path) {
-        let candidate = dir.join(bin);
-        if is_executable(&candidate) {
-            return Some(candidate);
-        }
+        // On Windows the extensionless file is usually a shell script, so the
+        // cmd/exe variant cmd can actually run comes first.
         #[cfg(windows)]
         for ext in ["exe", "cmd", "bat"] {
             let candidate = dir.join(format!("{bin}.{ext}"));
             if candidate.is_file() {
                 return Some(candidate);
             }
+        }
+        let candidate = dir.join(bin);
+        if is_executable(&candidate) {
+            return Some(candidate);
         }
     }
     None

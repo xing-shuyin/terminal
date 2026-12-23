@@ -10,6 +10,7 @@ mod keys;
 mod palette;
 mod project;
 mod session;
+mod shell_env;
 mod termview;
 
 use cpui::{Bitmap, Keymap, Options};

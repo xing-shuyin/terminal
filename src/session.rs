@@ -120,12 +120,18 @@ impl Session {
         let mut cmd = if cfg!(windows) {
             CommandBuilder::new_default_prog()
         } else {
+            // The user's own shell, as a login shell, so ~/.profile and the rc
+            // files that export PATH (fnm, nvm, Homebrew, ...) all apply.
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
             let mut cmd = CommandBuilder::new(shell);
             cmd.arg("-l");
             cmd
         };
         cmd.cwd(cwd);
+        #[cfg(windows)]
+        if let Some(path) = crate::shell_env::windows_path() {
+            cmd.env("PATH", path);
+        }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "terminal");

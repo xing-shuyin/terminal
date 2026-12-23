@@ -1,6 +1,6 @@
 //! The application: project sidebar, command rail, terminal tabs and status.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cpui::{App, Color, FileDialog, IconName, Rect, Style, Ui, Waker};
 
@@ -43,6 +43,7 @@ pub struct TermApp {
     active_tab: Option<u64>,
     next_tab_id: u64,
     sidebar_open: bool,
+    sidebar_width: f32,
     draft: Draft,
     editing: Option<EditTarget>,
     removing_project: Option<usize>,
@@ -79,6 +80,7 @@ impl TermApp {
             active_tab: None,
             next_tab_id: 1,
             sidebar_open: true,
+            sidebar_width: 310.0,
             draft: Draft::default(),
             editing: None,
             removing_project: None,
@@ -108,7 +110,8 @@ impl TermApp {
             .or_else(|| std::env::current_dir().ok())
             .filter(|p| p.is_dir())
             .unwrap_or_else(home);
-        self.open_tab(ui, "终端 1", cwd, None);
+        let title = self.tab_title(&cwd);
+        self.open_tab(ui, title, cwd, None);
         if self.ai_scan_enabled {
             self.start_ai_scan(ui.waker());
         }
@@ -197,8 +200,23 @@ impl TermApp {
     }
 
     fn open_shell_in(&mut self, ui: &mut Ui<'_>, cwd: PathBuf) {
-        let n = self.tabs.len() + 1;
-        self.open_tab(ui, format!("终端 {n}"), cwd, None);
+        let title = self.tab_title(&cwd);
+        self.open_tab(ui, title, cwd, None);
+    }
+
+    /// `folder N`: the project folder's name, then a number unique among open tabs.
+    fn tab_title(&self, cwd: &Path) -> String {
+        let folder = cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| cwd.to_string_lossy().to_string());
+        let prefix = format!("{folder} ");
+        let mut n = 1;
+        while self.tabs.iter().any(|t| t.title == format!("{prefix}{n}")) {
+            n += 1;
+        }
+        format!("{prefix}{n}")
     }
 
     fn new_shell_tab(&mut self, ui: &mut Ui<'_>) {
@@ -484,7 +502,7 @@ impl TermApp {
     fn sidebar(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         ui.column()
-            .w(310)
+            .w_fill()
             .h_fill()
             .bg(theme.background.mix(theme.muted, 0.65))
             .children(|ui| {
@@ -652,52 +670,57 @@ impl TermApp {
         let mut delete: Option<(usize, usize)> = None;
 
         ui.scroll().fill().px(6).pb(8).children(|ui| {
-            if saved.is_empty() && detected.is_empty() {
+            if saved.is_empty() && detected.is_empty() && ai_clis.is_empty() {
                 ui.empty("没有命令")
                     .icon(IconName::Play)
                     .description("选中项目后会自动检测可运行的命令");
                 return;
             }
-            if !saved.is_empty() {
-                ui.sidebar_label("已保存");
-            }
-            let project = self.active_project_index().unwrap_or(0);
-            for (index, cmd) in saved.iter().enumerate() {
-                let action = command_row(ui, &cmd.name, &cmd.command, "保存", true);
-                match action {
-                    Some(RowAction::Run) => {
-                        run = Some((cmd.name.clone(), cmd.command.clone(), cmd.cwd.clone()));
-                    }
-                    Some(RowAction::Edit) => edit = Some((project, index)),
-                    Some(RowAction::Delete) => delete = Some((project, index)),
-                    None => {}
+            ui.collapsible("项目命令").default_open(true).children(|ui| {
+                if saved.is_empty() && detected.is_empty() {
+                    ui.text("没有项目命令").text_sm().muted().mx(10);
                 }
-            }
-            if !detected.is_empty() {
-                ui.sidebar_label("自动检测");
-            }
-            for cmd in &detected {
-                if command_row(ui, &cmd.name, &cmd.command, cmd.source, false).is_some() {
-                    run = Some((cmd.name.clone(), cmd.command.clone(), None));
-                }
-            }
-            if !ai_clis.is_empty() {
-                let installed = ai_clis.iter().filter(|cli| cli.installed).count();
-                ui.sidebar_label(format!("AI CLI · {installed} 可用"));
-                for cli in &ai_clis {
-                    let args = self
-                        .store
-                        .ai_args
-                        .get(cli.bin)
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    match ai_cli_row(ui, cli, args, scanning) {
-                        Some(AiAction::Run) => ai_run = Some(cli.bin.to_string()),
-                        Some(AiAction::Edit) => ai_edit = Some(cli.bin.to_string()),
+                let project = self.active_project_index().unwrap_or(0);
+                for (index, cmd) in saved.iter().enumerate() {
+                    let action = command_row(ui, &cmd.name, &cmd.command, "保存", true);
+                    match action {
+                        Some(RowAction::Run) => {
+                            run = Some((cmd.name.clone(), cmd.command.clone(), cmd.cwd.clone()));
+                        }
+                        Some(RowAction::Edit) => edit = Some((project, index)),
+                        Some(RowAction::Delete) => delete = Some((project, index)),
                         None => {}
                     }
                 }
-            }
+                for cmd in &detected {
+                    if command_row(ui, &cmd.name, &cmd.command, cmd.source, false).is_some() {
+                        run = Some((cmd.name.clone(), cmd.command.clone(), None));
+                    }
+                }
+            });
+            ui.collapsible("AI CLI")
+                .default_open(true)
+                .children(|ui| {
+                    if ai_clis.is_empty() {
+                        ui.text("没有可用的 AI CLI").text_sm().muted().mx(10);
+                        return;
+                    }
+                    let installed = ai_clis.iter().filter(|cli| cli.installed).count();
+                    ui.sidebar_label(format!("{installed} 可用"));
+                    for cli in &ai_clis {
+                        let args = self
+                            .store
+                            .ai_args
+                            .get(cli.bin)
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        match ai_cli_row(ui, cli, args, scanning) {
+                            Some(AiAction::Run) => ai_run = Some(cli.bin.to_string()),
+                            Some(AiAction::Edit) => ai_edit = Some(cli.bin.to_string()),
+                            None => {}
+                        }
+                    }
+                });
         });
 
         if let Some((project, index)) = edit {
@@ -711,10 +734,19 @@ impl TermApp {
         }
         if let Some(bin) = ai_run {
             let args = self.store.ai_args.get(&bin).cloned().unwrap_or_default();
+            // Run the scanned executable by its full path: the shell's PATH may not
+            // include it (fnm/nvm), which is exactly when `claude` is not found.
+            let exe = self
+                .ai_clis
+                .iter()
+                .find(|cli| cli.bin == bin)
+                .and_then(|cli| cli.exe.clone())
+                .map(|exe| exe.to_string_lossy().to_string())
+                .unwrap_or_else(|| bin.clone());
             let command = if args.trim().is_empty() {
-                bin.clone()
+                format!("\"{exe}\"")
             } else {
-                format!("{bin} {args}")
+                format!("\"{exe}\" {args}")
             };
             self.run_command(ui, bin, command, None);
         }
@@ -1280,10 +1312,17 @@ impl App for TermApp {
         ui.column().fill().children(|ui| {
             ui.row().fill().children(|ui| {
                 if self.sidebar_open {
-                    self.sidebar(ui);
-                    ui.vertical_separator();
+                    // The split owns the width, so the sidebar itself fills its pane.
+                    let mut width = self.sidebar_width;
+                    ui.resizable(&mut width)
+                        .min(180)
+                        .max(520)
+                        .first(|ui| self.sidebar(ui))
+                        .second(|ui| self.main_area(ui));
+                    self.sidebar_width = width;
+                } else {
+                    self.main_area(ui);
                 }
-                self.main_area(ui);
             });
         });
         self.dialogs(ui);
