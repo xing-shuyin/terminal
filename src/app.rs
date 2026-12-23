@@ -919,7 +919,7 @@ impl TermApp {
             .gap(10)
             .children(|ui| {
                 ui.icon(IconName::Terminal);
-                ui.heading("项目终端");
+                ui.heading("Terminal");
                 ui.text("选择项目和命令，或直接新建一个终端会话").muted();
                 ui.row().gap(8).children(|ui| {
                     if ui
@@ -1328,6 +1328,12 @@ mod tests {
     }
 
     #[test]
+    fn the_app_icon_decodes() {
+        let icon = cpui::Bitmap::from_png(include_bytes!("../assets/icon.png"));
+        assert!(icon.is_ok(), "the window icon must decode: {icon:?}");
+    }
+
+    #[test]
     fn typing_reaches_the_shell() {
         let (mut app, mut target, mut ctx) = harness();
         // Let the terminal take focus first.
@@ -1419,7 +1425,7 @@ mod tests {
                 out.extend_from_slice(&row);
             }
             std::fs::write(
-                std::env::temp_dir().join(format!("cpterm-shot-{name}.bmp")),
+                std::env::temp_dir().join(format!("terminal-shot-{name}.bmp")),
                 out,
             )
             .unwrap();

@@ -1,4 +1,8 @@
-//! CPTerm: a project-aware terminal built on CPUI.
+//! Terminal: a project-aware terminal built on CPUI.
+
+// A GUI program, not a console one: without this Windows opens a black console
+// window beside the app. Debug builds keep it, for panics and prints.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod detect;
@@ -8,7 +12,7 @@ mod project;
 mod session;
 mod termview;
 
-use cpui::{Keymap, Options};
+use cpui::{Bitmap, Keymap, Options};
 
 use app::{Command, TermApp};
 
@@ -21,9 +25,13 @@ fn main() -> Result<(), cpui::Error> {
         .bind("mod-b", Command::ToggleSidebar)
         .bind("mod-shift-r", Command::RestartTab)
         .bind("mod-k", Command::ClearTerminal);
-    let options = Options::new("CPTerm")
+    let options = Options::new("Terminal")
         .size(1200, 760)
         .min_size(720, 480)
         .keymap(keymap);
+    let options = match Bitmap::from_png(include_bytes!("../assets/icon.png")) {
+        Ok(icon) => options.icon(icon),
+        Err(_) => options,
+    };
     cpui::run(options, TermApp::new())
 }

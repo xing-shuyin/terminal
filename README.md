@@ -1,4 +1,5 @@
-# CPTerm
+<p align="center"><img src="assets/icon.png" width="96" alt="Terminal icon"></p>
+<h1 align="center">Terminal</h1>
 
 基于 [CPUI](https://github.com/DEEIX-AI/cpui)（纯 CPU 渲染的原生 Rust 桌面 UI）实现的项目终端，
 交互模型参照 pi-web-ui 的终端面板：左侧命令栏 + 多标签终端。
@@ -61,9 +62,11 @@ Windows 下探测版本通过 `cmd /C` 以便运行 npm 的 `.cmd` shim，复制
 
 ## 项目与命令的存储位置
 
-- macOS：`~/Library/Application Support/cpterm/projects.json`
-- Windows：`%APPDATA%\cpterm\projects.json`
-- Linux：`~/.config/cpterm/projects.json`（或 `$XDG_CONFIG_HOME/cpterm`）
+- macOS：`~/Library/Application Support/terminal/projects.json`
+- Windows：`%APPDATA%\terminal\projects.json`
+- Linux：`~/.config/terminal/projects.json`（或 `$XDG_CONFIG_HOME/terminal`）
+
+旧版（应用曾用名 `cpterm`）的配置会在首次启动时自动读取一次，下次保存写入新路径。
 
 ## 体积与内存
 

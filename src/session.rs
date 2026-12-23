@@ -128,7 +128,7 @@ impl Session {
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        cmd.env("TERM_PROGRAM", "cpterm");
+        cmd.env("TERM_PROGRAM", "terminal");
 
         let child = pair
             .slave
@@ -159,7 +159,7 @@ impl Session {
         let reader_shared = Arc::clone(&shared);
         let reader_alive = Arc::clone(&alive);
         std::thread::Builder::new()
-            .name("cpterm-pty-reader".into())
+            .name("terminal-pty-reader".into())
             .spawn(move || {
                 let mut buf = [0u8; 16 * 1024];
                 loop {

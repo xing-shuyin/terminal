@@ -47,14 +47,16 @@ pub struct Store {
 
 impl Store {
     pub fn path() -> PathBuf {
-        config_dir().join("projects.json")
+        config_dir("terminal").join("projects.json")
     }
 
     pub fn load() -> Store {
-        let path = Store::path();
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+        // Read the projects saved under the app's former name once, so that
+        // renaming the app does not lose them; the next save writes the new path.
+        let text = std::fs::read_to_string(Store::path())
+            .or_else(|_| std::fs::read_to_string(config_dir("cpterm").join("projects.json")))
+            .ok();
+        text.and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default()
     }
 
@@ -76,19 +78,19 @@ impl Store {
     }
 }
 
-fn config_dir() -> PathBuf {
+fn config_dir(app: &str) -> PathBuf {
     if cfg!(target_os = "macos") {
-        return home().join("Library/Application Support/cpterm");
+        return home().join("Library/Application Support").join(app);
     }
     if cfg!(windows)
         && let Some(appdata) = std::env::var_os("APPDATA")
     {
-        return PathBuf::from(appdata).join("cpterm");
+        return PathBuf::from(appdata).join(app);
     }
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        return PathBuf::from(xdg).join("cpterm");
+        return PathBuf::from(xdg).join(app);
     }
-    home().join(".config/cpterm")
+    home().join(".config").join(app)
 }
 
 pub fn home() -> PathBuf {

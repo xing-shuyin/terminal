@@ -47,15 +47,15 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           mkdir -p dist
-          bin="target/${TARGET}/release/cpterm"
+          bin="target/${TARGET}/release/terminal"
           if [ "${RUNNER_OS}" = "Windows" ]; then
-            cp "${bin}.exe" "dist/cpterm-${TARGET}.exe"
+            cp "${bin}.exe" "dist/terminal-${TARGET}.exe"
           else
-            cp "${bin}" "dist/cpterm-${TARGET}"
+            cp "${bin}" "dist/terminal-${TARGET}"
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: cpterm-${{ matrix.target }}
+          name: terminal-${{ matrix.target }}
           path: dist/*
 
   publish:
