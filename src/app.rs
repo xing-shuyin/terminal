@@ -954,6 +954,9 @@ impl TermApp {
         let running = active.is_some_and(|t| t.running());
         let exit = active.and_then(|t| t.exit);
         let scroll = active.map(|t| t.scroll).unwrap_or(0);
+        let read_error = active
+            .and_then(|t| t.session.as_ref())
+            .and_then(|s| s.read_error());
         let theme = ui.theme();
         ui.row()
             .w_fill()
@@ -989,6 +992,12 @@ impl TermApp {
                     p.rounded(Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, dot);
                 });
                 ui.text(label).text_sm().muted();
+                if let Some(error) = &read_error {
+                    ui.text(format_args!("PTY: {error}"))
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .truncate();
+                }
             });
     }
 
@@ -1342,7 +1351,20 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "the typed command never reached the shell: {contents}"
+                "the typed command never reached the shell: contents={contents:?} exit={:?} error={:?} raw={:?}",
+                app.tabs
+                    .first_mut()
+                    .and_then(|t| t.session.as_mut())
+                    .and_then(|s| s.poll_exit()),
+                app.tabs
+                    .first()
+                    .and_then(|t| t.session.as_ref())
+                    .and_then(|s| s.read_error()),
+                app.tabs
+                    .first()
+                    .and_then(|t| t.session.as_ref())
+                    .map(|s| String::from_utf8_lossy(&s.raw_tail()).into_owned())
+                    .unwrap_or_default(),
             );
             std::thread::sleep(Duration::from_millis(50));
             ctx.frame(&mut target, &mut app);

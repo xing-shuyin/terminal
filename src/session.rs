@@ -14,6 +14,10 @@ const SCROLLBACK_LINES: usize = 10_000;
 
 struct TermState {
     parser: Parser,
+    /// The last bytes read from the PTY, kept for diagnostics.
+    raw_tail: Vec<u8>,
+    /// Why reading the PTY stopped, if it was an error rather than EOF.
+    error: Option<String>,
 }
 
 pub struct Session {
@@ -83,6 +87,8 @@ impl Session {
 
         let shared = Arc::new(Mutex::new(TermState {
             parser: Parser::new(rows, cols, SCROLLBACK_LINES),
+            raw_tail: Vec::new(),
+            error: None,
         }));
         let alive = Arc::new(AtomicBool::new(true));
         let reader_shared = Arc::clone(&shared);
@@ -93,9 +99,20 @@ impl Session {
                 let mut buf = [0u8; 16 * 1024];
                 loop {
                     match reader.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
+                        Err(error) => {
+                            if let Ok(mut state) = reader_shared.lock() {
+                                state.error = Some(error.to_string());
+                            }
+                            break;
+                        }
                         Ok(n) => {
                             if let Ok(mut state) = reader_shared.lock() {
+                                state.raw_tail.extend_from_slice(&buf[..n]);
+                                if state.raw_tail.len() > 8192 {
+                                    let excess = state.raw_tail.len() - 8192;
+                                    state.raw_tail.drain(..excess);
+                                }
                                 state.parser.process(&buf[..n]);
                             }
                             waker.wake();
@@ -170,6 +187,23 @@ impl Session {
         !self.exit_reported && self.alive.load(Ordering::Relaxed)
     }
 
+    /// Why reading the PTY stopped early, if it did.
+    pub fn read_error(&self) -> Option<String> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|state| state.error.clone())
+    }
+
+    /// The last bytes the PTY sent, for diagnostics.
+    #[allow(dead_code)]
+    pub fn raw_tail(&self) -> Vec<u8> {
+        self.shared
+            .lock()
+            .map(|state| state.raw_tail.clone())
+            .unwrap_or_default()
+    }
+
     /// The exit status, once the child ended: `Some(Some(code))`, or
     /// `Some(None)` when the code is unknown. `None` while it runs.
     pub fn poll_exit(&mut self) -> Option<Option<i32>> {
@@ -224,7 +258,10 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "the output never arrived: {contents}"
+                "the output never arrived: contents={contents:?} exit={:?} error={:?} raw={:?}",
+                session.poll_exit(),
+                session.read_error(),
+                String::from_utf8_lossy(&session.raw_tail()),
             );
             std::thread::sleep(Duration::from_millis(50));
         }
