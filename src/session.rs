@@ -18,11 +18,78 @@ struct TermState {
     raw_tail: Vec<u8>,
     /// Why reading the PTY stopped, if it was an error rather than EOF.
     error: Option<String>,
+    /// The tail of an escape sequence split across reads, for query scanning.
+    scan_tail: Vec<u8>,
+}
+
+impl TermState {
+    fn new(rows: u16, cols: u16) -> TermState {
+        TermState {
+            parser: Parser::new(rows, cols, SCROLLBACK_LINES),
+            raw_tail: Vec::new(),
+            error: None,
+            scan_tail: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, bytes: &[u8]) {
+        self.raw_tail.extend_from_slice(bytes);
+        if self.raw_tail.len() > 8192 {
+            let excess = self.raw_tail.len() - 8192;
+            self.raw_tail.drain(..excess);
+        }
+    }
+
+    /// Answers the terminal queries in `bytes` that programs wait for, such as
+    /// the cursor position report (`ESC[6n`) that ConPTY sends before showing
+    /// a prompt. Without a reply the shell never draws anything on Windows.
+    fn scan_queries(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut buf = std::mem::take(&mut self.scan_tail);
+        buf.extend_from_slice(bytes);
+        let mut replies = Vec::new();
+        let mut i = 0;
+        while i < buf.len() {
+            if buf[i] != 0x1b {
+                i += 1;
+                continue;
+            }
+            if i + 1 >= buf.len() {
+                self.scan_tail = vec![0x1b];
+                return replies;
+            }
+            if buf[i + 1] != b'[' {
+                i += 2;
+                continue;
+            }
+            let body = &buf[i + 2..];
+            let Some(end) = body.iter().position(|b| (0x40..=0x7e).contains(b)) else {
+                // Incomplete sequence: keep it for the next read, but do not
+                // grow without bound on malformed output.
+                if body.len() <= 32 {
+                    self.scan_tail = buf[i..].to_vec();
+                }
+                return replies;
+            };
+            let params = &body[..end];
+            match (params, body[end]) {
+                (b"6", b'n') => {
+                    let (row, col) = self.parser.screen().cursor_position();
+                    replies.extend_from_slice(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
+                }
+                (b"5", b'n') => replies.extend_from_slice(b"\x1b[0n"),
+                (b"", b'c') => replies.extend_from_slice(b"\x1b[?1;2c"),
+                (b">", b'c') => replies.extend_from_slice(b"\x1b[>0;276;0c"),
+                _ => {}
+            }
+            i += 2 + end + 1;
+        }
+        replies
+    }
 }
 
 pub struct Session {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn Child + Send + Sync>,
     shared: Arc<Mutex<TermState>>,
     alive: Arc<AtomicBool>,
@@ -85,12 +152,10 @@ impl Session {
             let _ = writer.flush();
         }
 
-        let shared = Arc::new(Mutex::new(TermState {
-            parser: Parser::new(rows, cols, SCROLLBACK_LINES),
-            raw_tail: Vec::new(),
-            error: None,
-        }));
+        let shared = Arc::new(Mutex::new(TermState::new(rows, cols)));
         let alive = Arc::new(AtomicBool::new(true));
+        let writer = Arc::new(Mutex::new(writer));
+        let reader_writer = Arc::clone(&writer);
         let reader_shared = Arc::clone(&shared);
         let reader_alive = Arc::clone(&alive);
         std::thread::Builder::new()
@@ -107,13 +172,17 @@ impl Session {
                             break;
                         }
                         Ok(n) => {
+                            let mut replies = Vec::new();
                             if let Ok(mut state) = reader_shared.lock() {
-                                state.raw_tail.extend_from_slice(&buf[..n]);
-                                if state.raw_tail.len() > 8192 {
-                                    let excess = state.raw_tail.len() - 8192;
-                                    state.raw_tail.drain(..excess);
-                                }
                                 state.parser.process(&buf[..n]);
+                                state.record(&buf[..n]);
+                                replies = state.scan_queries(&buf[..n]);
+                            }
+                            if !replies.is_empty()
+                                && let Ok(mut writer) = reader_writer.lock()
+                            {
+                                let _ = writer.write_all(&replies);
+                                let _ = writer.flush();
                             }
                             waker.wake();
                         }
@@ -135,12 +204,14 @@ impl Session {
         })
     }
 
-    pub fn write(&mut self, bytes: &[u8]) {
+    pub fn write(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        let _ = self.writer.write_all(bytes);
-        let _ = self.writer.flush();
+        if let Ok(mut writer) = self.writer.lock() {
+            let _ = writer.write_all(bytes);
+            let _ = writer.flush();
+        }
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
@@ -275,5 +346,18 @@ mod tests {
             .expect("spawn a shell");
         session.resize(40, 132);
         assert_eq!(session.screen_size(), Some((40, 132)));
+    }
+
+    #[test]
+    fn terminal_queries_are_answered() {
+        let mut state = TermState::new(24, 80);
+        assert_eq!(state.scan_queries(b"\x1b[6n"), b"\x1b[1;1R".to_vec());
+        assert_eq!(
+            state.scan_queries(b"\x1b[?25l\x1b[c"),
+            b"\x1b[?1;2c".to_vec()
+        );
+        assert_eq!(state.scan_queries(b"\x1b["), Vec::<u8>::new());
+        assert_eq!(state.scan_queries(b"6n"), b"\x1b[1;1R".to_vec());
+        assert_eq!(state.scan_queries(b"\x1b[5n"), b"\x1b[0n".to_vec());
     }
 }
