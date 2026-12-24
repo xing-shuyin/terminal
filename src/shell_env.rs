@@ -6,6 +6,7 @@
 //! cmd cannot use when the app is launched from Git Bash or a similar shell.
 //! fnm's shell variables are layered on top, as `fnm env` would in a console.
 
+#[cfg(windows)]
 use std::ffi::OsString;
 
 /// The PATH a Windows console gets when opened from Explorer: the Machine
