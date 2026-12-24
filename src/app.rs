@@ -2,11 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
-use cpui::{App, Color, FileDialog, IconName, Place, Rect, Style, Ui, Waker, t};
+use cpui::{App, Color, FileDialog, Font, IconName, Place, Rect, Style, Ui, Waker, t};
 
 use crate::detect::{self, AiCli, DetectedCommand};
 use crate::i18n;
-use crate::project::{CustomAi, Project, SavedCommand, Store, home};
+use crate::project::{CustomAi, Project, SavedCommand, Store, home, valid_ssh_destination};
+use crate::ssh_browse::{self, RemoteEntry};
 use crate::termview::TermTab;
 
 cpui::actions! {
@@ -19,7 +20,97 @@ cpui::actions! {
         ToggleSidebar = "toggle-sidebar",
         RestartTab = "restart-tab",
         ClearTerminal = "clear-terminal",
+        SplitRight = "split-right",
+        SplitDown = "split-down",
+        ClosePane = "close-pane",
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitDirection {
+    Horizontal,
+    Vertical,
+}
+
+/// A binary tree of terminal panes. Each leaf shows one tab; every tab can also
+/// have its own full-window tab, so switching tabs never destroys a split.
+#[derive(Clone, Debug)]
+enum SplitTree {
+    Leaf(u64),
+    Pair {
+        first: Box<SplitTree>,
+        second: Box<SplitTree>,
+        direction: SplitDirection,
+    },
+}
+
+impl SplitTree {
+    fn leaves(&self) -> Vec<u64> {
+        match self {
+            SplitTree::Leaf(id) => vec![*id],
+            SplitTree::Pair { first, second, .. } => {
+                let mut ids = first.leaves();
+                ids.extend(second.leaves());
+                ids
+            }
+        }
+    }
+
+    fn contains(&self, id: u64) -> bool {
+        match self {
+            SplitTree::Leaf(tab) => *tab == id,
+            SplitTree::Pair { first, second, .. } => first.contains(id) || second.contains(id),
+        }
+    }
+
+    /// Replaces the leaf showing `from` with `to`.
+    fn replace(&mut self, from: u64, to: u64) {
+        match self {
+            SplitTree::Leaf(id) if *id == from => *id = to,
+            SplitTree::Leaf(_) => {}
+            SplitTree::Pair { first, second, .. } => {
+                first.replace(from, to);
+                second.replace(from, to);
+            }
+        }
+    }
+
+    /// Removes the leaf showing `id`, collapsing its parent into the sibling.
+    /// Returns `false` if `id` was not present.
+    fn remove(&mut self, id: u64) -> bool {
+        match self {
+            SplitTree::Leaf(tab) => *tab == id,
+            SplitTree::Pair { first, second, .. } => {
+                if first.contains(id) {
+                    if matches!(**first, SplitTree::Leaf(_)) {
+                        *self = (**second).clone();
+                    } else {
+                        return first.remove(id);
+                    }
+                    true
+                } else if second.contains(id) {
+                    if matches!(**second, SplitTree::Leaf(_)) {
+                        *self = (**first).clone();
+                    } else {
+                        return second.remove(id);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
+/// A split view of one tab, with its own per-split state.
+#[derive(Clone, Debug)]
+struct SplitView {
+    tree: SplitTree,
+    /// Width or height of the first pane on the root split, in logical px.
+    root_size: f32,
+    /// Next tab to place in a newly created pane.
+    next_tab: u64,
 }
 
 #[derive(Default, Clone)]
@@ -67,6 +158,31 @@ pub struct TermApp {
     ai_add_open: bool,
     /// Errors in those fields, shown under them.
     ai_add_error: Option<String>,
+    /// Receiver for the background SSH directory listing.
+    ssh_browse_rx: Option<std::sync::mpsc::Receiver<Result<Vec<RemoteEntry>, String>>>,
+    /// Destination typed in the "new SSH project" dialog.
+    ssh_draft: String,
+    ssh_draft_error: Option<String>,
+    ssh_add_open: bool,
+    /// One-shot focus request for the destination field after a validation error.
+    ssh_add_refocus: bool,
+    /// Remote directory browser state, while connecting to an SSH project.
+    ssh_browse: Option<SshBrowse>,
+    /// Independent split layouts, one per tab.
+    splits: std::collections::BTreeMap<u64, SplitView>,
+    /// Currently focused pane in the active tab's split layout.
+    focused_pane: Option<u64>,
+    /// Set when a pane's terminal canvas takes a pointer press, for focus tracking.
+    pane_clicked: Option<u64>,
+}
+
+struct SshBrowse {
+    dest: String,
+    dir: String,
+    input: String,
+    entries: Vec<RemoteEntry>,
+    error: Option<String>,
+    loading: bool,
 }
 
 impl TermApp {
@@ -108,6 +224,15 @@ impl TermApp {
             ai_add_draft: (String::new(), String::new()),
             ai_add_open: false,
             ai_add_error: None,
+            ssh_browse_rx: None,
+            ssh_draft: String::new(),
+            ssh_draft_error: None,
+            ssh_add_open: false,
+            ssh_add_refocus: false,
+            ssh_browse: None,
+            splits: std::collections::BTreeMap::new(),
+            focused_pane: None,
+            pane_clicked: None,
         }
     }
 
@@ -120,7 +245,7 @@ impl TermApp {
         if self.active_project.is_none()
             && let Some(first) = self.store.projects.first()
         {
-            self.active_project = Some(first.path.clone());
+            self.active_project = Some(first.key());
         }
         self.detected_for = None;
         self.refresh_detected();
@@ -130,7 +255,7 @@ impl TermApp {
             .filter(|p| p.is_dir())
             .unwrap_or_else(home);
         let title = self.tab_title(&cwd);
-        self.open_tab(ui, title, cwd, None);
+        self.open_tab(ui, title, cwd, None, None);
         if self.ai_scan_enabled {
             self.start_ai_scan(ui.waker());
         }
@@ -167,7 +292,12 @@ impl TermApp {
     fn active_project_index(&self) -> Option<usize> {
         self.active_project
             .as_deref()
-            .and_then(|path| self.store.find(path))
+            .and_then(|key| self.store.find(key))
+    }
+
+    fn active_ssh_dest(&self) -> Option<String> {
+        self.active_project_index()
+            .and_then(|index| self.store.projects[index].ssh.clone())
     }
 
     fn project_dir(&self) -> Option<PathBuf> {
@@ -221,6 +351,7 @@ impl TermApp {
     /// the commands panel switch to whatever that terminal runs in.
     fn select_tab(&mut self, id: Option<u64>) {
         self.active_tab = id;
+        self.focused_pane = None;
         self.sync_project_to_active_tab();
     }
 
@@ -235,11 +366,20 @@ impl TermApp {
         else {
             return;
         };
-        let path = self
-            .store
-            .project_for_dir(&cwd)
-            .map(|index| self.store.projects[index].path.clone());
-        self.set_active_project(path);
+        let ssh = self
+            .active_tab
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+            .and_then(|tab| tab.ssh.clone());
+        let key = match ssh {
+            Some(ssh) => self.store.find_ssh(&ssh, &cwd.to_string_lossy()).map(|_| {
+                Project::new_ssh(String::new(), ssh, cwd.to_string_lossy().into_owned()).key()
+            }),
+            None => self
+                .store
+                .project_for_dir(&cwd)
+                .map(|index| self.store.projects[index].key()),
+        };
+        self.set_active_project(key);
     }
 
     fn add_project(&mut self, ui: &mut Ui<'_>, path: PathBuf) {
@@ -256,12 +396,149 @@ impl TermApp {
             self.toast = Some(t!("toast-project-added", name = &name).to_string());
         }
         self.set_active_project(Some(path_string));
-        self.open_shell_in(ui, path);
+        self.open_shell_in(ui, path, None);
     }
 
-    fn open_shell_in(&mut self, ui: &mut Ui<'_>, cwd: PathBuf) {
+    fn add_ssh_project(&mut self, ui: &mut Ui<'_>, dest: &str) {
+        let dest = dest.trim().to_string();
+        let error = if dest.is_empty() {
+            Some(t!("ssh-error-empty").to_string())
+        } else if !valid_ssh_destination(&dest) {
+            Some(t!("ssh-error-invalid", dest = &dest).to_string())
+        } else {
+            let key = Project::new_ssh(String::new(), dest.clone(), String::new()).key();
+            if self.store.find(&key).is_some() {
+                Some(t!("ssh-error-duplicate", dest = &dest).to_string())
+            } else {
+                None
+            }
+        };
+        if let Some(error) = error {
+            self.ssh_draft_error = Some(error);
+            self.ssh_add_refocus = true;
+            return;
+        }
+        let key = Project::new_ssh(String::new(), dest.clone(), String::new()).key();
+        self.store
+            .projects
+            .push(Project::new_ssh(dest.clone(), dest.clone(), String::new()));
+        self.toast = Some(t!("toast-ssh-project-added", dest = &dest).to_string());
+        self.ssh_add_open = false;
+        self.ssh_draft.clear();
+        self.ssh_draft_error = None;
+        ui.close_dialog("ssh-add");
+        self.save_store();
+        self.set_active_project(Some(key));
+        // Saved without a directory: the user picks it on first connect.
+        self.start_ssh_browse(dest, "/".to_string());
+    }
+
+    fn start_ssh_browse(&mut self, dest: String, dir: String) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let helper_dest = dest.clone();
+        let helper_dir = dir.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(ssh_browse::list_dir(&helper_dest, &helper_dir));
+        });
+        self.ssh_browse = Some(SshBrowse {
+            dest,
+            dir,
+            input: String::new(),
+            entries: Vec::new(),
+            error: None,
+            loading: true,
+        });
+        self.ssh_browse_rx = Some(receiver);
+    }
+
+    fn poll_ssh_browse(&mut self, waker: Waker) {
+        let Some(receiver) = &self.ssh_browse_rx else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(result) => {
+                self.ssh_browse_rx = None;
+                if let Some(browse) = &mut self.ssh_browse {
+                    browse.loading = false;
+                    match result {
+                        Ok(entries) => {
+                            browse.entries = entries;
+                            browse.error = None;
+                        }
+                        Err(error) => {
+                            browse.error = Some(error);
+                            browse.entries.clear();
+                        }
+                    }
+                }
+                waker.wake();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.ssh_browse_rx = None;
+                if let Some(browse) = &mut self.ssh_browse {
+                    browse.loading = false;
+                }
+            }
+        }
+    }
+
+    fn open_shell_in(&mut self, ui: &mut Ui<'_>, cwd: PathBuf, ssh: Option<String>) {
         let title = self.tab_title(&cwd);
-        self.open_tab(ui, title, cwd, None);
+        self.open_tab(ui, title, cwd, None, ssh);
+    }
+
+    /// Connects to a saved SSH project: opens the remote directory browser,
+    /// where the user picks the project directory for this connection.
+    fn connect_ssh_project(&mut self, index: usize) {
+        let Some(project) = self.store.projects.get(index) else {
+            return;
+        };
+        let Some(ssh) = project.ssh.clone() else {
+            return;
+        };
+        let dir = if project.path.is_empty() {
+            "/".to_string()
+        } else {
+            project.path.clone()
+        };
+        self.set_active_project(Some(
+            Project::new_ssh(String::new(), ssh.clone(), dir.clone()).key(),
+        ));
+        self.start_ssh_browse(ssh, dir);
+    }
+
+    /// Opens a terminal tab in the chosen remote directory and remembers it
+    /// as the directory of this SSH project.
+    fn finish_ssh_browse(&mut self, ui: &mut Ui<'_>, dir: String) {
+        let Some(browse) = self.ssh_browse.take() else {
+            return;
+        };
+        self.ssh_browse_rx = None;
+        let dest = browse.dest;
+        let path = PathBuf::from(&dir);
+        let title = self.tab_title(&path);
+        // Update the saved SSH project's directory, or bind it if its directory
+        // was empty.
+        let bound = self
+            .store
+            .projects
+            .iter()
+            .position(|p| p.ssh.as_deref() == Some(dest.as_str()));
+        if let Some(index) = bound {
+            let project = &mut self.store.projects[index];
+            if project.path != dir {
+                project.path = dir.clone();
+                // Any saved commands were relative to the old remote directory.
+                project.commands.clear();
+                self.detected_for = None;
+                self.save_store();
+            }
+            self.set_active_project(Some(
+                Project::new_ssh(String::new(), dest.clone(), dir.clone()).key(),
+            ));
+        }
+        self.open_tab(ui, title, path, None, Some(dest));
     }
 
     /// `folder N`: the project folder's name, then a number unique among open tabs.
@@ -280,12 +557,18 @@ impl TermApp {
     }
 
     fn new_shell_tab(&mut self, ui: &mut Ui<'_>) {
+        if let Some(index) = self.active_project_index()
+            && self.store.projects[index].ssh.is_some()
+        {
+            self.connect_ssh_project(index);
+            return;
+        }
         let cwd = self
             .project_dir()
             .or_else(|| std::env::current_dir().ok())
             .filter(|p| p.is_dir())
             .unwrap_or_else(home);
-        self.open_shell_in(ui, cwd);
+        self.open_shell_in(ui, cwd, None);
     }
 
     fn open_tab(
@@ -294,8 +577,9 @@ impl TermApp {
         title: impl Into<String>,
         cwd: PathBuf,
         command: Option<String>,
+        ssh: Option<String>,
     ) {
-        if !cwd.is_dir() {
+        if ssh.is_none() && !cwd.is_dir() {
             self.toast =
                 Some(t!("toast-dir-missing", path = cwd.display().to_string()).to_string());
             return;
@@ -303,15 +587,34 @@ impl TermApp {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let waker = ui.waker();
-        let mut tab = TermTab::new(id, title, cwd, command, waker);
+        let mut tab = TermTab::new(id, title, cwd, command, ssh, waker);
         tab.font_size = ui.theme().font_size;
         self.tabs.push(tab);
+        // If the active tab is split, a newly opened command or terminal joins
+        // that split instead of silently replacing the view behind it.
+        if let Some(active) = self.active_tab
+            && let Some(view) = self.splits.get_mut(&active)
+        {
+            let new_tab = view.next_tab;
+            view.next_tab += 1;
+            let target = view.tree.leaves().last().copied().unwrap_or(active);
+            self.replace_pane_tab(active, target, new_tab);
+            self.focused_pane = Some(new_tab);
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == new_tab) {
+                tab.focus_requested = true;
+            }
+            return;
+        }
         self.select_tab(Some(id));
     }
 
     fn close_tab(&mut self, id: u64) {
         if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
             self.tabs.remove(index);
+            for view in self.splits.values_mut() {
+                view.tree.remove(id);
+            }
+            self.splits.remove(&id);
             if self.active_tab == Some(id) {
                 let next = index.min(self.tabs.len().saturating_sub(1));
                 let next_id = self.tabs.get(next).map(|t| t.id);
@@ -344,8 +647,110 @@ impl TermApp {
     }
 
     fn active_tab_mut(&mut self) -> Option<&mut TermTab> {
-        let id = self.active_tab?;
+        let id = self.active_pane_tab();
         self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    /// The tab shown in the currently focused pane, or the active tab when unsplit.
+    fn active_pane_tab(&self) -> u64 {
+        self.focused_pane.or(self.active_tab).unwrap_or(0)
+    }
+
+    /// The tab shown in the split layout that owns `tab_id`.
+    fn split_source(&self, tab_id: u64) -> Option<u64> {
+        self.splits
+            .iter()
+            .find(|(_, view)| view.tree.contains(tab_id))
+            .map(|(&owner, _)| owner)
+    }
+
+    /// Replaces the tab shown in one leaf of `owner`'s split layout.
+    fn replace_pane_tab(&mut self, owner: u64, from: u64, to: u64) {
+        if let Some(view) = self.splits.get_mut(&owner) {
+            view.tree.replace(from, to);
+        }
+    }
+
+    /// Splits the focused pane of the active tab, opening a new shell beside it.
+    fn split_pane(&mut self, waker: Waker, direction: SplitDirection) {
+        let Some(source) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == self.active_pane_tab())
+            .map(|t| (t.cwd.clone(), t.ssh.clone()))
+        else {
+            return;
+        };
+        let (cwd, ssh) = source;
+        let owner = self.active_pane_tab();
+        let split_of = self.split_source(owner).unwrap_or(owner);
+        let new_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let title = self.tab_title(&cwd);
+        let mut new_tab = TermTab::new(new_id, title, cwd, None, ssh, waker);
+        new_tab.font_size = self
+            .tabs
+            .iter()
+            .find(|t| t.id == owner)
+            .map_or(13.0, |t| t.font_size);
+        new_tab.focus_requested = true;
+        self.tabs.push(new_tab);
+
+        if let Some(view) = self.splits.get_mut(&split_of) {
+            view.tree.replace(owner, new_id);
+            view.tree = SplitTree::Pair {
+                first: Box::new(view.tree.clone()),
+                second: Box::new(SplitTree::Leaf(new_id)),
+                direction,
+            };
+            view.next_tab = self.next_tab_id;
+        } else {
+            self.splits.insert(
+                owner,
+                SplitView {
+                    tree: SplitTree::Pair {
+                        first: Box::new(SplitTree::Leaf(owner)),
+                        second: Box::new(SplitTree::Leaf(new_id)),
+                        direction,
+                    },
+                    root_size: 420.0,
+                    next_tab: self.next_tab_id,
+                },
+            );
+        }
+        self.active_tab = Some(split_of);
+        self.focused_pane = Some(new_id);
+        self.sync_project_to_active_tab();
+    }
+
+    /// Closes the focused pane, or exits the split layout when one pane remains.
+    /// Removes one pane and collapses its tree; returns `true` if a split changed.
+    fn close_pane(&mut self) -> bool {
+        let focused = self.active_pane_tab();
+        let Some(owner) = self.split_source(focused) else {
+            self.close_tab(focused);
+            return false;
+        };
+        let Some(view) = self.splits.get(&owner).cloned() else {
+            return false;
+        };
+        self.close_tab(focused);
+        if view.tree.leaves().len() == 2 {
+            // Last pane of the split: collapse to the single surviving tab.
+            self.splits.remove(&owner);
+            self.focused_pane = None;
+            self.active_tab = view.tree.leaves().into_iter().find(|&id| id != focused);
+            if let Some(tab) = self.tabs.iter_mut().find(|t| Some(t.id) == self.active_tab) {
+                tab.focus_requested = true;
+            }
+            self.sync_project_to_active_tab();
+        } else {
+            self.focused_pane = None;
+            if let Some(view) = self.splits.get_mut(&owner) {
+                view.tree.remove(focused);
+            }
+        }
+        true
     }
 
     fn run_command(&mut self, ui: &mut Ui<'_>, name: String, command: String, cwd: Option<String>) {
@@ -369,7 +774,7 @@ impl TermApp {
             self.select_tab(Some(id));
             return;
         }
-        self.open_tab(ui, name, dir, Some(command));
+        self.open_tab(ui, name, dir, Some(command), None);
     }
 
     fn start_new_draft(&mut self) {
@@ -536,6 +941,16 @@ impl TermApp {
         {
             tab.write(b"\x0c");
         }
+        let waker = ui.waker();
+        if ui.action(Command::SplitRight) {
+            self.split_pane(waker.clone(), SplitDirection::Horizontal);
+        }
+        if ui.action(Command::SplitDown) {
+            self.split_pane(waker.clone(), SplitDirection::Vertical);
+        }
+        if ui.action(Command::ClosePane) {
+            self.close_pane();
+        }
     }
 
     fn menus(&mut self, ui: &mut Ui<'_>) {
@@ -545,10 +960,25 @@ impl TermApp {
                 if ui.menu_item(t!("menu-open-project")).clicked() {
                     self.pick_project = true;
                 }
+                if ui.menu_item(t!("menu-new-ssh-project")).clicked() {
+                    self.ssh_draft.clear();
+                    self.ssh_draft_error = None;
+                    self.ssh_add_open = true;
+                    ui.open_dialog("ssh-add");
+                }
                 ui.menu_separator();
                 if ui.menu_item(t!("menu-quit")).clicked() {
                     ui.quit();
                 }
+            });
+            ui.menu(t!("menu-pane")).children(|ui| {
+                ui.menu_item(t!("menu-split-right"))
+                    .action(Command::SplitRight);
+                ui.menu_item(t!("menu-split-down"))
+                    .action(Command::SplitDown);
+                ui.menu_separator();
+                ui.menu_item(t!("menu-close-pane"))
+                    .action(Command::ClosePane);
             });
             ui.menu(t!("menu-terminal")).children(|ui| {
                 ui.menu_item(t!("menu-close-tab")).action(Command::CloseTab);
@@ -607,7 +1037,7 @@ impl TermApp {
         ui.column()
             .w_fill()
             .h_fill()
-            .bg(theme.background.mix(theme.muted, 0.65))
+            .bg(theme.background.mix(theme.muted, 0.35))
             .children(|ui| {
                 ui.row()
                     .w_fill()
@@ -617,7 +1047,11 @@ impl TermApp {
                     .gap(4)
                     .items_center()
                     .children(|ui| {
-                        ui.text(t!("sidebar-projects")).font_bold();
+                        ui.text(t!("sidebar-projects"))
+                            .text_sm()
+                            .muted()
+                            .font_bold()
+                            .letter_spacing(0.4);
                         ui.spacer();
                         if ui
                             .button("")
@@ -629,33 +1063,47 @@ impl TermApp {
                         {
                             self.pick_project = true;
                         }
+                        if ui
+                            .button("")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Globe)
+                            .tooltip(t!("tooltip-add-ssh-project"))
+                            .clicked()
+                        {
+                            self.ssh_draft.clear();
+                            self.ssh_draft_error = None;
+                            self.ssh_add_open = true;
+                            ui.open_dialog("ssh-add");
+                        }
                     });
 
-                let projects: Vec<(String, String)> = self
-                    .store
-                    .projects
-                    .iter()
-                    .map(|p| (p.name.clone(), p.path.clone()))
-                    .collect();
                 let mut selected = self.active_project.clone();
                 let mut remove = None;
                 let mut open = None;
+                let mut connect = None;
                 let mut hovered_now = None;
                 ui.scroll().w_fill().max_h(200).children(|ui| {
-                    if projects.is_empty() {
+                    if self.store.projects.is_empty() {
                         ui.text(t!("sidebar-no-projects")).text_sm().muted().mx(10);
                     }
-                    for (index, (name, path)) in projects.iter().enumerate() {
-                        let saved = self
-                            .store
-                            .projects
-                            .get(index)
-                            .map(|p| p.commands.len())
-                            .unwrap_or(0);
+                    for index in 0..self.store.projects.len() {
+                        let Some(project) = self.store.projects.get(index) else {
+                            continue;
+                        };
+                        let key = project.key();
+                        let name = project.name.clone();
+                        let ssh = project.ssh.clone();
+                        let path = project.path.clone();
+                        let saved = project.commands.len();
                         let mut item = ui
-                            .sidebar_item(&mut selected, Some(path.clone()), name)
-                            .icon(IconName::Folder);
-                        if saved > 0 {
+                            .sidebar_item(&mut selected, Some(key.clone()), name)
+                            .icon(if ssh.is_some() {
+                                IconName::Server
+                            } else {
+                                IconName::Folder
+                            });
+                        if saved > 0 && self.project_hover != Some(index) {
                             item = item.badge(saved);
                         }
                         let response = item.response();
@@ -676,13 +1124,25 @@ impl TermApp {
                                         .button("")
                                         .ghost()
                                         .small()
-                                        .icon(IconName::Plus)
-                                        .tooltip(t!("tooltip-new-tab-here"))
+                                        .icon(if ssh.is_some() {
+                                            IconName::Play
+                                        } else {
+                                            IconName::Plus
+                                        })
+                                        .tooltip(if ssh.is_some() {
+                                            t!("action-connect").to_string()
+                                        } else {
+                                            t!("tooltip-new-tab-here").to_string()
+                                        })
                                         .response();
                                     (button.clicked(), button.hovered())
                                 });
                             if clicked {
-                                open = Some(path.clone());
+                                if ssh.is_some() {
+                                    connect = Some(index);
+                                } else {
+                                    open = Some(path.clone());
+                                }
                             }
                             if hovered {
                                 hovered_now = Some(index);
@@ -691,14 +1151,36 @@ impl TermApp {
                         if response.hovered() {
                             hovered_now = Some(index);
                         }
+                        if ssh.is_some() && response.clicked() {
+                            connect = Some(index);
+                        }
                         ui.context_menu(&response).children(|ui| {
                             if ui.menu_item(t!("menu-open-in-terminal")).clicked() {
-                                open = Some(path.clone());
+                                if ssh.is_some() {
+                                    connect = Some(index);
+                                } else {
+                                    open = Some(path.clone());
+                                }
                             }
                             if ui.menu_item(t!("menu-remove-project")).clicked() {
                                 remove = Some(index);
                             }
                         });
+                        // Flat SSH tag on its own line, under the project name.
+                        if let Some(dest) = &ssh {
+                            let tag = t!("badge-ssh").to_string();
+                            let color = ui.theme().accent;
+                            ui.row().px(8).pb(5).gap(6).items_center().children(|ui| {
+                                ui.canvas(26.0, 15.0).paint(|p| {
+                                    let t = *p.theme();
+                                    p.rounded(Rect::new(0.0, 0.0, 26.0, 15.0), 2.0, t.muted);
+                                    let font = Font::ui(9.0);
+                                    let w = p.measure(font, &tag);
+                                    p.text(font, ((26.0 - w) / 2.0, 2.0), &tag, color);
+                                });
+                                ui.text(dest).mono().text_sm().muted().truncate();
+                            });
+                        }
                     }
                 });
                 self.project_hover = hovered_now;
@@ -706,7 +1188,10 @@ impl TermApp {
                     self.set_active_project(selected);
                 }
                 if let Some(path) = open {
-                    self.open_shell_in(ui, PathBuf::from(path));
+                    self.open_shell_in(ui, PathBuf::from(path), None);
+                }
+                if let Some(index) = connect {
+                    self.connect_ssh_project(index);
                 }
                 if let Some(index) = remove {
                     self.removing_project = Some(index);
@@ -727,7 +1212,11 @@ impl TermApp {
             .gap(4)
             .items_center()
             .children(|ui| {
-                ui.text(t!("sidebar-commands")).font_bold();
+                ui.text(t!("sidebar-commands"))
+                    .text_sm()
+                    .muted()
+                    .font_bold()
+                    .letter_spacing(0.4);
                 ui.spacer();
                 if ui
                     .button("")
@@ -752,6 +1241,7 @@ impl TermApp {
                 }
             });
 
+        let ssh_dest = self.active_ssh_dest();
         if self.editing.is_some() {
             ui.column().px(10).pb(8).gap(6).children(|ui| {
                 ui.text_input(&mut self.draft.name)
@@ -763,13 +1253,14 @@ impl TermApp {
                     ui.text_input(&mut self.draft.cwd)
                         .placeholder(t!("placeholder-command-cwd"))
                         .mono();
-                    if ui
-                        .button("")
-                        .ghost()
-                        .small()
-                        .icon(IconName::FolderOpen)
-                        .tooltip(t!("tooltip-pick-dir"))
-                        .clicked()
+                    if ssh_dest.is_none()
+                        && ui
+                            .button("")
+                            .ghost()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .tooltip(t!("tooltip-pick-dir"))
+                            .clicked()
                     {
                         ui.show_file_dialog(
                             "pick-command-cwd",
@@ -787,6 +1278,38 @@ impl TermApp {
                 });
             });
             ui.separator();
+        }
+
+        if let Some(dest) = &ssh_dest {
+            ui.column().px(10).pb(6).gap(6).children(|ui| {
+                ui.row().w_fill().items_center().gap(4).children(|ui| {
+                    ui.icon(IconName::Terminal);
+                    ui.text(dest).mono().text_sm().truncate();
+                    ui.spacer();
+                    let glyph = if self.ssh_browse.is_some() {
+                        IconName::Close
+                    } else {
+                        IconName::Play
+                    };
+                    if ui
+                        .button("")
+                        .ghost()
+                        .small()
+                        .icon(glyph)
+                        .tooltip(t!("action-connect"))
+                        .clicked()
+                    {
+                        if self.ssh_browse.is_some() {
+                            self.ssh_browse = None;
+                            self.ssh_browse_rx = None;
+                        } else if let Some(index) = self.active_project_index() {
+                            self.connect_ssh_project(index);
+                        }
+                    }
+                });
+                ui.text(t!("commands-empty")).text_sm().muted();
+            });
+            return;
         }
 
         let saved: Vec<SavedCommand> = self
@@ -923,7 +1446,6 @@ impl TermApp {
 
     fn tab_bar(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        let radius = theme.radius;
         ui.row()
             .w_fill()
             .items_center()
@@ -958,25 +1480,17 @@ impl TermApp {
                         .gap(5)
                         .pl(8.0)
                         .pr(2.0)
-                        .py(1.0)
-                        .rounded(radius)
-                        .border(
-                            1,
-                            if active {
-                                theme.border
-                            } else {
-                                theme.background
-                            },
-                        );
+                        .py(3.0)
+                        .border(1, theme.background);
                     if active {
-                        style = style.bg(theme.surface);
+                        style = style.bg(theme.surface).border(1, theme.border);
                     }
                     let (closed, response) = ui
                         .container(style)
                         .hover(|s| s.bg(theme.muted))
                         .children_with_response(|ui| {
-                            ui.canvas(8.0, 8.0).paint(|p| {
-                                p.rounded(Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, dot);
+                            ui.canvas(6.0, 6.0).paint(|p| {
+                                p.rounded(Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, dot);
                             });
                             ui.text(&label).text_sm().truncate();
                             ui.button("")
@@ -1009,6 +1523,37 @@ impl TermApp {
                     .clicked()
                 {
                     self.new_shell_tab(ui);
+                }
+                if ui
+                    .button("")
+                    .ghost()
+                    .small()
+                    .icon(IconName::SplitView)
+                    .tooltip(t!("tooltip-split-right"))
+                    .clicked()
+                {
+                    self.split_pane(ui.waker(), SplitDirection::Horizontal);
+                }
+                if ui
+                    .button("")
+                    .ghost()
+                    .small()
+                    .icon(IconName::PanelBottom)
+                    .tooltip(t!("tooltip-split-down"))
+                    .clicked()
+                {
+                    self.split_pane(ui.waker(), SplitDirection::Vertical);
+                }
+                if self.split_source(self.active_pane_tab()).is_some()
+                    && ui
+                        .button("")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Close)
+                        .tooltip(t!("tooltip-close-pane"))
+                        .clicked()
+                {
+                    self.close_pane();
                 }
                 ui.spacer();
                 if let Some(id) = self.active_tab {
@@ -1085,26 +1630,125 @@ impl TermApp {
         ui.column().fill().min_w(0).children(|ui| {
             self.tab_bar(ui);
             ui.separator();
-            ui.column().fill().children(|ui| match self.active_tab {
-                Some(id) => {
-                    let mut restart = false;
-                    let mut close = false;
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-                        let outcome = tab.show(ui);
-                        restart = outcome.restart;
-                        close = outcome.close;
-                    }
-                    if restart {
-                        self.restart_tab(ui, id);
-                    }
-                    if close {
-                        self.close_tab(id);
-                    }
+            self.pane_clicked = None;
+            let mut restart = None;
+            let mut close = None;
+            let split = self
+                .active_tab
+                .and_then(|owner| self.splits.get(&owner).cloned());
+            if let Some(owner) = self.active_tab
+                && let Some(mut view) = split
+            {
+                self.show_split(
+                    ui,
+                    owner,
+                    &view.tree,
+                    &mut view.root_size,
+                    &mut restart,
+                    &mut close,
+                );
+                if let Some(current) = self.splits.get_mut(&owner) {
+                    current.root_size = view.root_size;
                 }
-                None => self.empty_state(ui),
-            });
+            } else {
+                ui.column().fill().children(|ui| match self.active_tab {
+                    Some(id) => self.show_tab(ui, id),
+                    None => self.empty_state(ui),
+                });
+            }
+            if let Some(id) = restart {
+                self.restart_tab(ui, id);
+            }
+            if let Some(id) = close {
+                if self.split_source(id).is_some() {
+                    self.close_pane_of(self.active_tab.unwrap_or(id), id);
+                } else {
+                    self.close_tab(id);
+                }
+            }
             self.status_bar(ui);
         });
+    }
+
+    /// Declares one split tree, wiring the divider and the focused pane.
+    fn show_split(
+        &mut self,
+        ui: &mut Ui<'_>,
+        owner: u64,
+        tree: &SplitTree,
+        root_size: &mut f32,
+        restart: &mut Option<u64>,
+        close: &mut Option<u64>,
+    ) {
+        match tree {
+            SplitTree::Leaf(id) => {
+                let mut clicked = false;
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == *id) {
+                    let outcome = tab.show(ui);
+                    if outcome.restart {
+                        *restart = Some(*id);
+                    }
+                    if outcome.close {
+                        *close = Some(*id);
+                    }
+                    clicked = outcome.clicked;
+                }
+                if clicked {
+                    self.pane_clicked = Some(*id);
+                    self.focus_pane(owner, *id);
+                }
+            }
+            SplitTree::Pair {
+                first,
+                second,
+                direction,
+            } => {
+                let vertical = *direction == SplitDirection::Vertical;
+                let mut size = *root_size;
+                let split = ui.resizable(&mut size).min(140).min_rest(140);
+                let split = if vertical { split.vertical() } else { split };
+                split
+                    .first(|ui| self.show_split(ui, owner, first, root_size, restart, close))
+                    .second(|ui| self.show_split(ui, owner, second, root_size, restart, close));
+                *root_size = size;
+            }
+        }
+    }
+
+    /// Shows one terminal tab and handles its context menu (restart/close).
+    fn show_tab(&mut self, ui: &mut Ui<'_>, id: u64) {
+        let mut restart = false;
+        let mut close = false;
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            let outcome = tab.show(ui);
+            restart = outcome.restart;
+            close = outcome.close;
+        }
+        if restart {
+            self.restart_tab(ui, id);
+        }
+        if close {
+            self.close_tab(id);
+        }
+    }
+
+    fn focus_pane(&mut self, owner: u64, id: u64) {
+        if self.focused_pane != Some(id) {
+            self.focused_pane = Some(id);
+            self.active_tab = Some(owner);
+            self.sync_project_to_active_tab();
+        }
+    }
+
+    fn close_pane_of(&mut self, owner: u64, id: u64) {
+        if self.active_pane_tab() == id {
+            self.close_pane();
+        } else {
+            self.close_tab(id);
+            if let Some(view) = self.splits.get_mut(&owner) {
+                view.tree.remove(id);
+            }
+        }
     }
 
     fn empty_state(&mut self, ui: &mut Ui<'_>) {
@@ -1134,6 +1778,17 @@ impl TermApp {
                     {
                         self.pick_project = true;
                     }
+                    if ui
+                        .button(t!("menu-new-ssh-project"))
+                        .outline()
+                        .icon(IconName::Server)
+                        .clicked()
+                    {
+                        self.ssh_draft.clear();
+                        self.ssh_draft_error = None;
+                        self.ssh_add_open = true;
+                        ui.open_dialog("ssh-add");
+                    }
                 });
             });
     }
@@ -1160,7 +1815,7 @@ impl TermApp {
             .py(4)
             .gap(12)
             .items_center()
-            .bg(theme.surface)
+            .bg(theme.background.mix(theme.muted, 0.35))
             .children(|ui| {
                 ui.icon(IconName::Folder);
                 ui.text(&cwd).text_sm().muted().truncate();
@@ -1198,6 +1853,141 @@ impl TermApp {
     }
 
     fn dialogs(&mut self, ui: &mut Ui<'_>) {
+        if self.ssh_add_open {
+            let mut done = false;
+            ui.dialog("ssh-add")
+                .title(t!("dialog-ssh-project-title"))
+                .children(|ui| {
+                    ui.text(t!("dialog-ssh-project-hint")).text_sm().muted();
+                    let mut draft = std::mem::take(&mut self.ssh_draft);
+                    let field = ui
+                        .text_input(&mut draft)
+                        .autofocus()
+                        .mono()
+                        .placeholder(t!("placeholder-ssh-destination"))
+                        .response();
+                    let submitted = field.submitted();
+                    if std::mem::take(&mut self.ssh_add_refocus) {
+                        ui.focus(&field);
+                    }
+                    self.ssh_draft = draft;
+                    if let Some(error) = &self.ssh_draft_error {
+                        let error = error.clone();
+                        let danger = ui.theme().danger;
+                        ui.text(error).text_sm().text_color(danger);
+                    }
+                    ui.row().gap(8).justify_end().children(|ui| {
+                        if ui.button(t!("action-cancel")).clicked() {
+                            done = true;
+                        }
+                        if ui.button(t!("action-save")).primary().clicked() || submitted {
+                            let dest = self.ssh_draft.clone();
+                            self.add_ssh_project(ui, &dest);
+                        }
+                    });
+                });
+            if done || ui.dialog_dismissed("ssh-add") {
+                self.ssh_add_open = false;
+                self.ssh_draft_error = None;
+                ui.close_dialog("ssh-add");
+            }
+        }
+
+        if let Some(mut browse) = self.ssh_browse.take() {
+            let mut nav: Option<String> = None;
+            let mut choose: Option<String> = None;
+            let mut cancel = false;
+            let handled = ui
+                .dialog("ssh-browse")
+                .title(t!("tooltip-ssh-browse", ssh = &browse.dest))
+                .children(|ui| {
+                    ui.text(t!("ssh-browse-hint", ssh = &browse.dest))
+                        .text_sm()
+                        .muted();
+                    let title = t!("ssh-browse-select").to_string();
+                    let mut input = browse.input.clone();
+                    let submitted = ui
+                        .text_input(&mut input)
+                        .autofocus()
+                        .mono()
+                        .placeholder("/path/to/project")
+                        .submitted();
+                    browse.input.clone_from(&input);
+                    if submitted {
+                        let target = if browse.input.trim().is_empty() {
+                            browse.dir.clone()
+                        } else {
+                            ssh_browse::join_remote(&browse.dir, browse.input.trim())
+                        };
+                        nav = Some(target);
+                        return;
+                    }
+                    ui.row().w_fill().items_center().gap(6).children(|ui| {
+                        ui.text("/").text_sm().mono().muted();
+                        ui.text(browse.dir.trim_start_matches('/'))
+                            .text_sm()
+                            .mono()
+                            .truncate();
+                    });
+                    if let Some(error) = &browse.error {
+                        let error = error.clone();
+                        let danger = ui.theme().danger;
+                        ui.text(error).text_sm().text_color(danger);
+                    }
+                    ui.scroll().h(200).w_fill().children(|ui| {
+                        if browse.loading {
+                            ui.text(t!("ai-scanning")).text_sm().muted();
+                        } else {
+                            if ui
+                                .button(format!("📁 {}", t!("ssh-browse-parent")))
+                                .ghost()
+                                .small()
+                                .clicked()
+                            {
+                                nav = Some(ssh_browse::join_remote(&browse.dir, ".."));
+                                return;
+                            }
+                            if browse.entries.is_empty() && browse.error.is_none() {
+                                ui.text(t!("ssh-browse-empty")).text_sm().muted();
+                            }
+                            for entry in &browse.entries {
+                                let path = ssh_browse::join_remote(&browse.dir, &entry.name);
+                                if ui
+                                    .button(format!("📁 {}", entry.name))
+                                    .ghost()
+                                    .small()
+                                    .clicked()
+                                {
+                                    nav = Some(path);
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                    ui.row().gap(8).justify_end().children(|ui| {
+                        if ui.button(t!("action-cancel")).clicked() {
+                            cancel = true;
+                        }
+                        if ui.button(&title).primary().clicked() {
+                            choose = Some(browse.dir.clone());
+                        }
+                    });
+                });
+            if cancel || ui.dialog_dismissed("ssh-browse") {
+                self.ssh_browse_rx = None;
+                ui.close_dialog("ssh-browse");
+            } else if let Some(dir) = choose {
+                ui.close_dialog("ssh-browse");
+                self.finish_ssh_browse(ui, dir);
+            } else if let Some(dir) = nav {
+                let dest = browse.dest.clone();
+                self.ssh_browse = Some(browse);
+                self.start_ssh_browse(dest, dir);
+            } else if handled.is_some() {
+                self.ssh_browse = Some(browse);
+            }
+        }
+
         if let Some(id) = self.renaming_tab {
             let mut done = false;
             ui.dialog("rename-tab")
@@ -1526,6 +2316,7 @@ impl App for TermApp {
         self.handle_actions(ui);
         self.refresh_detected();
         self.poll_ai_scan();
+        self.poll_ssh_browse(ui.waker());
         for tab in &mut self.tabs {
             tab.poll();
         }
@@ -1556,9 +2347,9 @@ impl App for TermApp {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use cpui::{Context, Key, Offscreen, Shortcut, Theme};
+    use cpui::{Context, Key, Offscreen, Shortcut, Theme, Waker};
 
-    use super::TermApp;
+    use super::{SplitDirection, TermApp};
     use crate::project::Store;
 
     fn harness() -> (TermApp, Offscreen, Context) {
@@ -1612,6 +2403,43 @@ mod tests {
         ctx.input.released = false;
         ctx.input.down = false;
         ctx.frame(target, app);
+    }
+
+    #[test]
+    fn splitting_runs_panes_side_by_side_and_closing_the_pane_restores_one() {
+        let (mut app, mut target, mut ctx) = harness();
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+        let initial: Vec<u64> = app.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(initial.len(), 1);
+        let owner = initial[0];
+
+        app.split_pane(Waker::new(|| {}), SplitDirection::Horizontal);
+        assert_eq!(
+            app.tabs.len(),
+            2,
+            "a split opens a second independent shell"
+        );
+        let view = app.splits.get(&owner).expect("a split layout exists");
+        assert_eq!(view.tree.leaves(), vec![owner, 2]);
+        assert_eq!(app.active_pane_tab(), 2);
+
+        // Both terminals render and stay alive in the same frame.
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+        assert!(
+            app.tabs
+                .iter()
+                .all(|t| t.running() || t.spawn_error.is_some())
+        );
+        assert!(app.splits.contains_key(&owner));
+
+        app.close_pane();
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.splits.is_empty(), "the last pane collapses the split");
+        assert_eq!(app.active_tab, Some(owner));
     }
 
     #[test]

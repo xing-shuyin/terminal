@@ -19,6 +19,10 @@ pub struct Project {
     pub path: String,
     #[serde(default)]
     pub commands: Vec<SavedCommand>,
+    /// An SSH destination (`[user@]host` or an ssh config alias); when set,
+    /// `path` is a remote directory rather than a local one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<String>,
 }
 
 impl Project {
@@ -27,12 +31,63 @@ impl Project {
             name,
             path,
             commands: Vec::new(),
+            ssh: None,
         }
+    }
+
+    pub fn new_ssh(name: String, ssh: String, path: String) -> Project {
+        Project {
+            name,
+            path,
+            commands: Vec::new(),
+            ssh: Some(ssh),
+        }
+    }
+
+    pub fn is_ssh(&self) -> bool {
+        self.ssh.is_some()
     }
 
     pub fn dir(&self) -> PathBuf {
         PathBuf::from(&self.path)
     }
+
+    /// Identity of this project: the SSH destination and remote directory for
+    /// SSH projects, the local directory otherwise.
+    pub fn key(&self) -> String {
+        match &self.ssh {
+            Some(ssh) => format!("ssh://{ssh}{}", self.path),
+            None => self.path.clone(),
+        }
+    }
+}
+
+/// A destination accepted by `ssh`: `[user@]host`, optionally with an alias
+/// from `~/.ssh/config`. A remote project stores no host key or credentials.
+pub fn valid_ssh_destination(input: &str) -> bool {
+    let dest = input.trim();
+    if dest.is_empty() || dest.len() > 255 || dest.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let host = dest.split_once('@').map_or(dest, |(user, host)| {
+        if user.is_empty()
+            || !user
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            return "";
+        }
+        host
+    });
+    !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Quotes a remote path for the remote shell started by `ssh`.
+pub fn quote_remote_path(path: &str) -> String {
+    format!("'{}'", path.replace('\'', "'\\''"))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -103,16 +158,26 @@ impl Store {
         Ok(())
     }
 
-    pub fn find(&self, path: &str) -> Option<usize> {
-        self.projects.iter().position(|p| p.path == path)
+    pub fn find(&self, key: &str) -> Option<usize> {
+        self.projects.iter().position(|p| p.key() == key)
+    }
+
+    pub fn find_ssh(&self, ssh: &str, path: &str) -> Option<usize> {
+        self.projects
+            .iter()
+            .position(|p| p.ssh.as_deref() == Some(ssh) && p.path == path)
     }
 
     /// The project `dir` belongs to: the exact match, or else the closest
     /// project containing it, since a terminal may run in a subdirectory.
+    /// SSH projects are skipped: their remote paths are not local directories.
     pub fn project_for_dir(&self, dir: &Path) -> Option<usize> {
         let dir = dir_key(dir);
         let mut best: Option<(usize, usize)> = None;
         for (index, project) in self.projects.iter().enumerate() {
+            if project.is_ssh() {
+                continue;
+            }
             let path = dir_key(&project.dir());
             if dir == path {
                 return Some(index);
@@ -204,6 +269,45 @@ mod tests {
             "the closest project wins"
         );
         assert_eq!(store.project_for_dir(Path::new("/elsewhere")), None);
+    }
+
+    #[test]
+    fn ssh_projects_round_trip_and_are_keyed_separately() {
+        let mut store = Store::default();
+        store
+            .projects
+            .push(Project::new("local".into(), "/work/app".into()));
+        store.projects.push(Project::new_ssh(
+            "dev".into(),
+            "user@dev".into(),
+            "/srv/app".into(),
+        ));
+        let json = serde_json::to_string(&store).unwrap();
+        let back: Store = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.projects[1].ssh.as_deref(), Some("user@dev"));
+        assert_eq!(back.find("ssh://user@dev/srv/app"), Some(1));
+        assert_eq!(back.find("/work/app"), Some(0));
+        assert_eq!(back.find_ssh("user@dev", "/srv/app"), Some(1));
+        assert_eq!(back.project_for_dir(Path::new("/srv/app")), None);
+    }
+
+    #[test]
+    fn ssh_destinations_are_validated() {
+        assert!(valid_ssh_destination("server"));
+        assert!(valid_ssh_destination("user@server.example.com"));
+        assert!(valid_ssh_destination("my-alias_1"));
+        assert!(!valid_ssh_destination(""));
+        assert!(!valid_ssh_destination("user@"));
+        assert!(!valid_ssh_destination("@host"));
+        assert!(!valid_ssh_destination("user name@host"));
+        assert!(!valid_ssh_destination("user@bad host"));
+        assert!(!valid_ssh_destination("-oProxyCommand=evil"));
+    }
+
+    #[test]
+    fn remote_paths_are_quoted() {
+        assert_eq!(quote_remote_path("/srv/my app"), "'/srv/my app'");
+        assert_eq!(quote_remote_path("/srv/it's"), "'/srv/it'\\''s'");
     }
 
     #[test]

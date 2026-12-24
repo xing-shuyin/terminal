@@ -105,6 +105,31 @@ impl Session {
         rows: u16,
         cols: u16,
     ) -> Result<Session, String> {
+        Self::spawn_with(waker, cwd, command, None, rows, cols)
+    }
+
+    /// Spawns a shell in a PTY, optionally over SSH into `ssh_dest`.
+    ///
+    /// For an SSH session, `cwd` is a remote path: it is never passed to the
+    /// local process's `cwd`, only quoted into the remote shell's startup line.
+    pub fn spawn_ssh(
+        waker: Waker,
+        ssh_dest: &str,
+        remote_dir: &Path,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Session, String> {
+        Self::spawn_with(waker, remote_dir, None, Some(ssh_dest), rows, cols)
+    }
+
+    fn spawn_with(
+        waker: Waker,
+        cwd: &Path,
+        command: Option<&str>,
+        ssh_dest: Option<&str>,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Session, String> {
         let rows = rows.max(1);
         let cols = cols.max(1);
         let pty = native_pty_system();
@@ -117,7 +142,17 @@ impl Session {
             })
             .map_err(|e| t!("error-open-pty", error = e.to_string()).to_string())?;
 
-        let mut cmd = if cfg!(windows) {
+        let mut cmd = if let Some(dest) = ssh_dest {
+            let mut cmd = CommandBuilder::new("ssh");
+            // Force a PTY and start a login shell in the chosen remote
+            // directory, so the host's profile and PATH apply.
+            cmd.arg("-t");
+            cmd.arg(dest);
+            let remote = crate::project::quote_remote_path(&cwd.to_string_lossy());
+            let startup = format!("cd {remote} && exec ${{SHELL:-/bin/sh}} -l");
+            cmd.arg(startup);
+            cmd
+        } else if cfg!(windows) {
             CommandBuilder::new_default_prog()
         } else {
             // The user's own shell, as a login shell, so ~/.profile and the rc
@@ -127,7 +162,9 @@ impl Session {
             cmd.arg("-l");
             cmd
         };
-        cmd.cwd(cwd);
+        if ssh_dest.is_none() {
+            cmd.cwd(cwd);
+        }
         #[cfg(windows)]
         if let Some(path) = crate::shell_env::windows_path() {
             cmd.env("PATH", &path);

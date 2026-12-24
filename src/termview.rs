@@ -3,19 +3,17 @@
 
 use std::path::PathBuf;
 
-use cpui::{Font, Key, Rect, Sizing, Ui, Waker, t};
+use cpui::{Font, Key, Rect, Shortcut, Sizing, Ui, Waker, t};
 
 use crate::keys;
 use crate::palette::Palette;
 use crate::session::Session;
 
 /// Inner padding of the terminal surface, in logical pixels.
-const MARGIN: f32 = 8.0;
 const PAD_X: f32 = 12.0;
 const PAD_Y: f32 = 10.0;
-const ORIGIN_X: f32 = MARGIN + PAD_X;
-const ORIGIN_Y: f32 = MARGIN + PAD_Y;
-const CARD_RADIUS: f32 = 10.0;
+const ORIGIN_X: f32 = PAD_X;
+const ORIGIN_Y: f32 = PAD_Y;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 pub struct CellPos {
@@ -43,6 +41,7 @@ impl Selection {
 pub struct TermOutcome {
     pub restart: bool,
     pub close: bool,
+    pub clicked: bool,
 }
 
 pub struct TermTab {
@@ -61,6 +60,8 @@ pub struct TermTab {
     pub focus_requested: bool,
     pub font_size: f32,
     focused_last: bool,
+    /// SSH destination for remote tabs; `None` for local ones.
+    pub ssh: Option<String>,
 }
 
 impl TermTab {
@@ -69,6 +70,7 @@ impl TermTab {
         title: impl Into<String>,
         cwd: PathBuf,
         command: Option<String>,
+        ssh: Option<String>,
         waker: Waker,
     ) -> TermTab {
         let mut tab = TermTab {
@@ -86,6 +88,7 @@ impl TermTab {
             focus_requested: true,
             font_size: 13.0,
             focused_last: false,
+            ssh,
         };
         tab.start(waker);
         tab
@@ -95,7 +98,11 @@ impl TermTab {
         self.session = None;
         self.spawn_error = None;
         self.exit = None;
-        match Session::spawn(waker, &self.cwd, self.command.as_deref(), 24, 80) {
+        let result = match &self.ssh {
+            Some(dest) => Session::spawn_ssh(waker, dest, &self.cwd, 24, 80),
+            None => Session::spawn(waker, &self.cwd, self.command.as_deref(), 24, 80),
+        };
+        match result {
             Ok(session) => self.session = Some(session),
             Err(error) => self.spawn_error = Some(error),
         }
@@ -155,19 +162,7 @@ impl TermTab {
             .aria_label(t!("terminal-aria"))
             .paint(|p| {
                 let (w, h) = p.size();
-                p.rect(Rect::new(0.0, 0.0, w, h), theme.background);
-                let card = Rect::new(
-                    MARGIN,
-                    MARGIN,
-                    (w - 2.0 * MARGIN).max(0.0),
-                    (h - 2.0 * MARGIN).max(0.0),
-                );
-                p.rounded(card, CARD_RADIUS, theme.border);
-                p.rounded(
-                    Rect::new(card.x + 1.0, card.y + 1.0, card.w - 2.0, card.h - 2.0),
-                    CARD_RADIUS - 1.0,
-                    palette.bg,
-                );
+                p.rect(Rect::new(0.0, 0.0, w, h), palette.bg);
                 p.opaque();
                 let (rows, cols) = grid_dims(w, h, cell_w, line_h);
                 let Some(session) = &self.session else {
@@ -200,7 +195,7 @@ impl TermTab {
                         let width = p.measure(label_font, &label);
                         p.text(
                             label_font,
-                            (w - width - ORIGIN_X, MARGIN + 4.0),
+                            (w - width - ORIGIN_X, ORIGIN_Y),
                             &label,
                             palette.fg,
                         );
@@ -223,11 +218,24 @@ impl TermTab {
         self.focused_last = response.focused();
 
         if response.focused() {
+            // CPUI handles Tab as focus traversal. For a terminal, Tab belongs
+            // to the shell (completion): take it before after_layout moves the
+            // keyboard focus to the next button.
+            let tab = ui.take_key(Key::Tab);
             let text = ui
                 .ime_on(&response)
                 .map(|ime| ime.text().to_string())
                 .unwrap_or_default();
-            let shortcuts = ui.input().shortcuts.clone();
+            let mut shortcuts = ui.input().shortcuts.clone();
+            if tab {
+                shortcuts.push(Shortcut {
+                    mods: cpui::Mods {
+                        shift: ui.input().shift,
+                        ..cpui::Mods::default()
+                    },
+                    key: cpui::KeyCode::Named(Key::Tab),
+                });
+            }
             let encoded = keys::encode(&shortcuts, &text, !self.selection_text.is_empty());
             if encoded.copy {
                 let copy = self.selection_text.clone();
@@ -269,6 +277,7 @@ impl TermTab {
             && pressed
             && let Some(cell) = cell_at(rect, pointer, cell_w, line_h, cols, rows)
         {
+            outcome.clicked = true;
             self.anchor = Some(cell);
             self.selection = Some(Selection {
                 start: cell,
@@ -631,6 +640,6 @@ mod tests {
             None,
             "less than one row and column once the padding is taken"
         );
-        assert_eq!(resize_dims(400.0, 300.0, 8.0, 16.0), Some((16, 45)));
+        assert_eq!(resize_dims(400.0, 300.0, 8.0, 16.0), Some((17, 47)));
     }
 }
