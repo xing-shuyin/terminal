@@ -2,9 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use cpui::{App, Color, FileDialog, IconName, Rect, Style, Ui, Waker};
+use cpui::{App, Color, FileDialog, IconName, Place, Rect, Style, Ui, Waker, t};
 
 use crate::detect::{self, AiCli, DetectedCommand};
+use crate::i18n;
 use crate::project::{CustomAi, Project, SavedCommand, Store, home};
 use crate::termview::TermTab;
 
@@ -44,6 +45,9 @@ pub struct TermApp {
     next_tab_id: u64,
     sidebar_open: bool,
     sidebar_width: f32,
+    /// The project row under the pointer in the previous frame, so its +
+    /// button can replace the badge while hovered.
+    project_hover: Option<usize>,
     draft: Draft,
     editing: Option<EditTarget>,
     removing_project: Option<usize>,
@@ -87,6 +91,7 @@ impl TermApp {
             next_tab_id: 1,
             sidebar_open: true,
             sidebar_width: 310.0,
+            project_hover: None,
             draft: Draft::default(),
             editing: None,
             removing_project: None,
@@ -107,6 +112,11 @@ impl TermApp {
     }
 
     fn boot(&mut self, ui: &mut Ui<'_>) {
+        // A language picked in the menu wins over the system's, and applies before
+        // the first frame lays any text out.
+        if let Some(tag) = self.store.language.as_deref() {
+            ui.set_language(tag);
+        }
         if self.active_project.is_none()
             && let Some(first) = self.store.projects.first()
         {
@@ -187,6 +197,15 @@ impl TermApp {
         }
     }
 
+    /// Switches the interface language, framework text included, and remembers the
+    /// choice for the next start.
+    fn set_language(&mut self, ui: &mut Ui<'_>, tag: &str) {
+        if ui.set_language(tag) {
+            self.store.language = Some(tag.to_string());
+            self.save_store();
+        }
+    }
+
     fn set_active_project(&mut self, path: Option<String>) {
         if self.active_project == path {
             return;
@@ -196,6 +215,31 @@ impl TermApp {
         self.save_store();
         self.detected_for = None;
         self.editing = None;
+    }
+
+    /// Makes `id` the active tab and follows it: the project selection and
+    /// the commands panel switch to whatever that terminal runs in.
+    fn select_tab(&mut self, id: Option<u64>) {
+        self.active_tab = id;
+        self.sync_project_to_active_tab();
+    }
+
+    /// Selects the project of the active terminal, or none when it runs
+    /// outside every project: the commands panel then describes its own
+    /// directory, which is what the terminal on screen is about.
+    fn sync_project_to_active_tab(&mut self) {
+        let Some(cwd) = self
+            .active_tab
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+            .map(|tab| tab.cwd.clone())
+        else {
+            return;
+        };
+        let path = self
+            .store
+            .project_for_dir(&cwd)
+            .map(|index| self.store.projects[index].path.clone());
+        self.set_active_project(path);
     }
 
     fn add_project(&mut self, ui: &mut Ui<'_>, path: PathBuf) {
@@ -209,7 +253,7 @@ impl TermApp {
             self.store
                 .projects
                 .push(Project::new(name.clone(), path_string.clone()));
-            self.toast = Some(format!("已添加项目 {name}"));
+            self.toast = Some(t!("toast-project-added", name = &name).to_string());
         }
         self.set_active_project(Some(path_string));
         self.open_shell_in(ui, path);
@@ -252,7 +296,8 @@ impl TermApp {
         command: Option<String>,
     ) {
         if !cwd.is_dir() {
-            self.toast = Some(format!("目录不存在：{}", cwd.display()));
+            self.toast =
+                Some(t!("toast-dir-missing", path = cwd.display().to_string()).to_string());
             return;
         }
         let id = self.next_tab_id;
@@ -261,7 +306,7 @@ impl TermApp {
         let mut tab = TermTab::new(id, title, cwd, command, waker);
         tab.font_size = ui.theme().font_size;
         self.tabs.push(tab);
-        self.active_tab = Some(id);
+        self.select_tab(Some(id));
     }
 
     fn close_tab(&mut self, id: u64) {
@@ -269,7 +314,8 @@ impl TermApp {
             self.tabs.remove(index);
             if self.active_tab == Some(id) {
                 let next = index.min(self.tabs.len().saturating_sub(1));
-                self.active_tab = self.tabs.get(next).map(|t| t.id);
+                let next_id = self.tabs.get(next).map(|t| t.id);
+                self.select_tab(next_id);
             }
         }
     }
@@ -292,7 +338,8 @@ impl TermApp {
             .unwrap_or(0) as isize;
         let len = self.tabs.len() as isize;
         let next = (current + delta).rem_euclid(len) as usize;
-        self.active_tab = Some(self.tabs[next].id);
+        let id = self.tabs[next].id;
+        self.select_tab(Some(id));
         self.tabs[next].focus_requested = true;
     }
 
@@ -319,7 +366,7 @@ impl TermApp {
             tab.cwd = dir;
             tab.restart(waker);
             tab.focus_requested = true;
-            self.active_tab = Some(id);
+            self.select_tab(Some(id));
             return;
         }
         self.open_tab(ui, name, dir, Some(command));
@@ -350,7 +397,7 @@ impl TermApp {
         let name = self.draft.name.trim().to_string();
         let command = self.draft.command.trim().to_string();
         if name.is_empty() || command.is_empty() {
-            self.toast = Some("名称和命令不能为空".into());
+            self.toast = Some(t!("toast-name-command-required").to_string());
             return;
         }
         let cwd = {
@@ -369,7 +416,7 @@ impl TermApp {
                     None => {
                         // No project yet: save into the directory the terminal runs in.
                         let Some(dir) = self.project_dir() else {
-                            self.toast = Some("没有可保存到的项目目录".into());
+                            self.toast = Some(t!("toast-no-project-dir").to_string());
                             return;
                         };
                         let name = dir
@@ -421,17 +468,17 @@ impl TermApp {
         let name = self.ai_add_draft.0.trim().to_string();
         let bin = self.ai_add_draft.1.trim().to_string();
         if name.is_empty() || bin.is_empty() {
-            self.ai_add_error = Some("名称和可执行文件都不能为空".into());
+            self.ai_add_error = Some(t!("ai-add-error-empty").to_string());
             return;
         }
         if self.ai_clis.iter().any(|cli| cli.bin == bin)
             || self.store.ai_custom.iter().any(|ai| ai.bin == bin)
         {
-            self.ai_add_error = Some(format!("{bin} 已经在列表里"));
+            self.ai_add_error = Some(t!("ai-add-error-duplicate", bin = &bin).to_string());
             return;
         }
         if !detect::find_ai_cli(&bin) {
-            self.ai_add_error = Some(format!("在 PATH 中找不到 {bin}"));
+            self.ai_add_error = Some(t!("ai-add-error-not-found", bin = &bin).to_string());
             return;
         }
         self.store.ai_custom.push(CustomAi { name, bin });
@@ -493,30 +540,43 @@ impl TermApp {
 
     fn menus(&mut self, ui: &mut Ui<'_>) {
         ui.menu_bar().children(|ui| {
-            ui.menu("文件").children(|ui| {
-                ui.menu_item("新建终端").action(Command::NewTab);
-                if ui.menu_item("打开项目目录…").clicked() {
+            ui.menu(t!("menu-file")).children(|ui| {
+                ui.menu_item(t!("menu-new-tab")).action(Command::NewTab);
+                if ui.menu_item(t!("menu-open-project")).clicked() {
                     self.pick_project = true;
                 }
                 ui.menu_separator();
-                if ui.menu_item("退出").clicked() {
+                if ui.menu_item(t!("menu-quit")).clicked() {
                     ui.quit();
                 }
             });
-            ui.menu("终端").children(|ui| {
-                ui.menu_item("关闭终端").action(Command::CloseTab);
-                ui.menu_item("重启终端").action(Command::RestartTab);
-                ui.menu_item("清屏").action(Command::ClearTerminal);
+            ui.menu(t!("menu-terminal")).children(|ui| {
+                ui.menu_item(t!("menu-close-tab")).action(Command::CloseTab);
+                ui.menu_item(t!("menu-restart-tab"))
+                    .action(Command::RestartTab);
+                ui.menu_item(t!("menu-clear"))
+                    .action(Command::ClearTerminal);
                 ui.menu_separator();
-                if ui.menu_item("复制").clicked() {
+                if ui.menu_item(t!("menu-copy")).clicked() {
                     self.copy_selection(ui);
                 }
-                if ui.menu_item("粘贴").clicked() {
+                if ui.menu_item(t!("menu-paste")).clicked() {
                     self.paste_clipboard(ui);
                 }
             });
-            ui.menu("视图").children(|ui| {
-                ui.menu_item("命令栏").action(Command::ToggleSidebar);
+            ui.menu(t!("menu-view")).children(|ui| {
+                ui.menu_item(t!("menu-sidebar"))
+                    .action(Command::ToggleSidebar);
+                ui.menu_separator();
+                ui.submenu(t!("menu-language")).children(|ui| {
+                    let current = cpui::i18n::language();
+                    for tag in cpui::i18n::languages() {
+                        let active = current.as_deref() == Some(tag.as_str());
+                        if ui.menu_item(i18n::endonym(&tag)).checked(active).clicked() {
+                            self.set_language(ui, &tag);
+                        }
+                    }
+                });
             });
         });
     }
@@ -525,7 +585,7 @@ impl TermApp {
         if std::mem::take(&mut self.pick_project) {
             ui.show_file_dialog(
                 "pick-project",
-                FileDialog::open_folder().title("选择项目目录"),
+                FileDialog::open_folder().title(t!("dialog-pick-project").to_string()),
             );
         }
         let picked_project = ui
@@ -557,14 +617,14 @@ impl TermApp {
                     .gap(4)
                     .items_center()
                     .children(|ui| {
-                        ui.text("项目").font_bold();
+                        ui.text(t!("sidebar-projects")).font_bold();
                         ui.spacer();
                         if ui
                             .button("")
                             .ghost()
                             .small()
                             .icon(IconName::FolderPlus)
-                            .tooltip("添加项目目录…")
+                            .tooltip(t!("tooltip-add-project"))
                             .clicked()
                         {
                             self.pick_project = true;
@@ -580,12 +640,10 @@ impl TermApp {
                 let mut selected = self.active_project.clone();
                 let mut remove = None;
                 let mut open = None;
+                let mut hovered_now = None;
                 ui.scroll().w_fill().max_h(200).children(|ui| {
                     if projects.is_empty() {
-                        ui.text("还没有项目，点 + 添加一个目录")
-                            .text_sm()
-                            .muted()
-                            .mx(10);
+                        ui.text(t!("sidebar-no-projects")).text_sm().muted().mx(10);
                     }
                     for (index, (name, path)) in projects.iter().enumerate() {
                         let saved = self
@@ -601,16 +659,49 @@ impl TermApp {
                             item = item.badge(saved);
                         }
                         let response = item.response();
-                        ui.context_menu(&response).children(|ui| {
-                            if ui.menu_item("在终端中打开").clicked() {
+                        // One frame behind the pointer, because a row's hover is only known
+                        // after it lays out: the + replaces the badge while the row is hovered,
+                        // and stays while the pointer is on the + itself.
+                        if self.project_hover == Some(index) {
+                            let size = theme.control_height_sm;
+                            let rect = response.rect();
+                            let place = Place::At(
+                                rect.x + rect.w - size - 4.0,
+                                rect.y + (rect.h - size) / 2.0,
+                            );
+                            let ((clicked, hovered), _) = ui
+                                .overlay_for(&response, place)
+                                .children_with_response(|ui| {
+                                    let button = ui
+                                        .button("")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Plus)
+                                        .tooltip(t!("tooltip-new-tab-here"))
+                                        .response();
+                                    (button.clicked(), button.hovered())
+                                });
+                            if clicked {
                                 open = Some(path.clone());
                             }
-                            if ui.menu_item("移除项目").clicked() {
+                            if hovered {
+                                hovered_now = Some(index);
+                            }
+                        }
+                        if response.hovered() {
+                            hovered_now = Some(index);
+                        }
+                        ui.context_menu(&response).children(|ui| {
+                            if ui.menu_item(t!("menu-open-in-terminal")).clicked() {
+                                open = Some(path.clone());
+                            }
+                            if ui.menu_item(t!("menu-remove-project")).clicked() {
                                 remove = Some(index);
                             }
                         });
                     }
                 });
+                self.project_hover = hovered_now;
                 if selected != self.active_project {
                     self.set_active_project(selected);
                 }
@@ -636,14 +727,14 @@ impl TermApp {
             .gap(4)
             .items_center()
             .children(|ui| {
-                ui.text("命令").font_bold();
+                ui.text(t!("sidebar-commands")).font_bold();
                 ui.spacer();
                 if ui
                     .button("")
                     .ghost()
                     .small()
                     .icon(IconName::Refresh)
-                    .tooltip("重新检测命令")
+                    .tooltip(t!("tooltip-refresh-commands"))
                     .clicked()
                 {
                     self.detected_for = None;
@@ -654,7 +745,7 @@ impl TermApp {
                     .ghost()
                     .small()
                     .icon(IconName::Plus)
-                    .tooltip("新增命令")
+                    .tooltip(t!("tooltip-add-command"))
                     .clicked()
                 {
                     self.start_new_draft();
@@ -664,33 +755,33 @@ impl TermApp {
         if self.editing.is_some() {
             ui.column().px(10).pb(8).gap(6).children(|ui| {
                 ui.text_input(&mut self.draft.name)
-                    .placeholder("名称，如 dev");
+                    .placeholder(t!("placeholder-command-name"));
                 ui.text_input(&mut self.draft.command)
-                    .placeholder("命令，如 npm run dev")
+                    .placeholder(t!("placeholder-command-line"))
                     .mono();
                 ui.row().gap(4).children(|ui| {
                     ui.text_input(&mut self.draft.cwd)
-                        .placeholder("目录（默认项目目录）")
+                        .placeholder(t!("placeholder-command-cwd"))
                         .mono();
                     if ui
                         .button("")
                         .ghost()
                         .small()
                         .icon(IconName::FolderOpen)
-                        .tooltip("选择目录")
+                        .tooltip(t!("tooltip-pick-dir"))
                         .clicked()
                     {
                         ui.show_file_dialog(
                             "pick-command-cwd",
-                            FileDialog::open_folder().title("命令工作目录"),
+                            FileDialog::open_folder().title(t!("dialog-command-cwd").to_string()),
                         );
                     }
                 });
                 ui.row().gap(6).justify_end().children(|ui| {
-                    if ui.button("取消").small().clicked() {
+                    if ui.button(t!("action-cancel")).small().clicked() {
                         self.editing = None;
                     }
-                    if ui.button("保存").small().primary().clicked() {
+                    if ui.button(t!("action-save")).small().primary().clicked() {
                         self.save_draft();
                     }
                 });
@@ -715,15 +806,16 @@ impl TermApp {
         let mut add_ai = false;
 
         ui.scroll().fill().px(6).pb(8).children(|ui| {
-            ui.collapsible("项目命令")
+            ui.collapsible(t!("section-project-commands"))
                 .default_open(true)
                 .children(|ui| {
                     if saved.is_empty() && detected.is_empty() {
-                        ui.text("没有项目命令").text_sm().muted().mx(10);
+                        ui.text(t!("commands-empty")).text_sm().muted().mx(10);
                     }
                     let project = self.active_project_index().unwrap_or(0);
+                    let saved_source = t!("source-saved").to_string();
                     for (index, cmd) in saved.iter().enumerate() {
-                        let action = command_row(ui, &cmd.name, &cmd.command, "保存", true);
+                        let action = command_row(ui, &cmd.name, &cmd.command, &saved_source, true);
                         match action {
                             Some(RowAction::Run) => {
                                 run =
@@ -746,15 +838,15 @@ impl TermApp {
                 let available: Vec<&AiCli> = ai_clis.iter().filter(|cli| cli.installed).collect();
                 if available.is_empty() {
                     ui.text(if scanning {
-                        "检测中…"
+                        t!("ai-scanning")
                     } else {
-                        "没有检测到 AI CLI"
+                        t!("ai-none")
                     })
                     .text_sm()
                     .muted()
                     .mx(10);
                 } else {
-                    ui.sidebar_label(format!("{} 可用", available.len()));
+                    ui.sidebar_label(t!("ai-available", count = available.len()));
                 }
                 for cli in available {
                     let args = self
@@ -771,7 +863,7 @@ impl TermApp {
                     }
                 }
                 if ui
-                    .button("添加 AI CLI…")
+                    .button(t!("ai-add-button"))
                     .ghost()
                     .small()
                     .icon(IconName::Plus)
@@ -900,7 +992,7 @@ impl TermApp {
                     }
                 }
                 if let Some(id) = select {
-                    self.active_tab = Some(id);
+                    self.select_tab(Some(id));
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                         tab.focus_requested = true;
                     }
@@ -913,7 +1005,7 @@ impl TermApp {
                     .ghost()
                     .small()
                     .icon(IconName::Plus)
-                    .tooltip("新建终端 (⌘T)")
+                    .tooltip(t!("tooltip-new-tab-shortcut"))
                     .clicked()
                 {
                     self.new_shell_tab(ui);
@@ -925,7 +1017,7 @@ impl TermApp {
                         .ghost()
                         .small()
                         .icon(IconName::RotateCcw)
-                        .tooltip("重启终端")
+                        .tooltip(t!("tooltip-restart-tab"))
                         .clicked()
                     {
                         self.restart_tab(ui, id);
@@ -935,7 +1027,7 @@ impl TermApp {
                         .ghost()
                         .small()
                         .icon(IconName::Edit)
-                        .tooltip("重命名终端")
+                        .tooltip(t!("tooltip-rename-tab"))
                         .clicked()
                     {
                         self.rename_draft = self
@@ -952,7 +1044,7 @@ impl TermApp {
                         .ghost()
                         .small()
                         .icon(IconName::Close)
-                        .tooltip("关闭终端")
+                        .tooltip(t!("tooltip-close-tab"))
                         .clicked()
                     {
                         self.close_tab(id);
@@ -964,9 +1056,9 @@ impl TermApp {
                     .small()
                     .icon(IconName::Menu)
                     .tooltip(if self.sidebar_open {
-                        "隐藏命令栏"
+                        t!("tooltip-hide-sidebar")
                     } else {
-                        "显示命令栏"
+                        t!("tooltip-show-sidebar")
                     })
                     .clicked()
                 {
@@ -980,11 +1072,11 @@ impl TermApp {
             return tab.title.clone();
         }
         if tab.spawn_error.is_some() {
-            return format!("{} · 失败", tab.title);
+            return t!("tab-failed", title = &tab.title).to_string();
         }
         match tab.exit {
             Some(Some(code)) => format!("{} · {code}", tab.title),
-            Some(None) => format!("{} · 已退出", tab.title),
+            Some(None) => t!("tab-exited", title = &tab.title).to_string(),
             None => tab.title.clone(),
         }
     }
@@ -1024,10 +1116,10 @@ impl TermApp {
             .children(|ui| {
                 ui.icon(IconName::Terminal);
                 ui.heading("Terminal");
-                ui.text("选择项目和命令，或直接新建一个终端会话").muted();
+                ui.text(t!("empty-hint")).muted();
                 ui.row().gap(8).children(|ui| {
                     if ui
-                        .button("新建终端")
+                        .button(t!("action-new-tab"))
                         .primary()
                         .icon(IconName::Plus)
                         .clicked()
@@ -1035,7 +1127,7 @@ impl TermApp {
                         self.new_shell_tab(ui);
                     }
                     if ui
-                        .button("打开项目目录…")
+                        .button(t!("action-open-project"))
                         .outline()
                         .icon(IconName::FolderOpen)
                         .clicked()
@@ -1080,17 +1172,17 @@ impl TermApp {
                     ui.text(format_args!("↑{scroll}")).text_sm().muted();
                 }
                 let (dot, label) = if running {
-                    (theme.success, "运行中".to_string())
+                    (theme.success, t!("status-running").to_string())
                 } else if let Some(code) = exit {
                     (
                         theme.muted_foreground,
                         match code {
-                            Some(code) => format!("已退出 {code}"),
-                            None => "已退出".to_string(),
+                            Some(code) => t!("status-exited-code", code = code).to_string(),
+                            None => t!("status-exited").to_string(),
                         },
                     )
                 } else {
-                    (theme.muted_foreground, "未启动".to_string())
+                    (theme.muted_foreground, t!("status-not-started").to_string())
                 };
                 ui.canvas(8.0, 8.0).paint(|p| {
                     p.rounded(Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, dot);
@@ -1108,26 +1200,28 @@ impl TermApp {
     fn dialogs(&mut self, ui: &mut Ui<'_>) {
         if let Some(id) = self.renaming_tab {
             let mut done = false;
-            ui.dialog("rename-tab").title("重命名终端").children(|ui| {
-                let submitted = ui
-                    .text_input(&mut self.rename_draft)
-                    .autofocus()
-                    .submitted();
-                ui.row().gap(8).justify_end().children(|ui| {
-                    if ui.button("取消").clicked() {
-                        done = true;
-                    }
-                    if ui.button("保存").primary().clicked() || submitted {
-                        let title = self.rename_draft.trim().to_string();
-                        if !title.is_empty()
-                            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
-                        {
-                            tab.title = title;
+            ui.dialog("rename-tab")
+                .title(t!("dialog-rename-tab"))
+                .children(|ui| {
+                    let submitted = ui
+                        .text_input(&mut self.rename_draft)
+                        .autofocus()
+                        .submitted();
+                    ui.row().gap(8).justify_end().children(|ui| {
+                        if ui.button(t!("action-cancel")).clicked() {
+                            done = true;
                         }
-                        done = true;
-                    }
+                        if ui.button(t!("action-save")).primary().clicked() || submitted {
+                            let title = self.rename_draft.trim().to_string();
+                            if !title.is_empty()
+                                && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+                            {
+                                tab.title = title;
+                            }
+                            done = true;
+                        }
+                    });
                 });
-            });
             if done || ui.dialog_dismissed("rename-tab") {
                 self.renaming_tab = None;
                 if done {
@@ -1146,24 +1240,22 @@ impl TermApp {
                 .to_string();
             let mut done = false;
             ui.dialog("ai-args")
-                .title(format!("{name} · 自定义参数"))
+                .title(t!("dialog-ai-args-title", name = &name))
                 .children(|ui| {
-                    ui.text("额外的命令行参数，会拼在可执行文件后面。留空则直接运行。")
-                        .text_sm()
-                        .muted();
+                    ui.text(t!("dialog-ai-args-hint")).text_sm().muted();
                     let submitted = ui
                         .text_input(&mut self.ai_args_draft)
                         .mono()
                         .placeholder("--model opus --dangerously-skip-permissions")
                         .submitted();
                     ui.row().gap(8).justify_end().children(|ui| {
-                        if ui.button("清空").clicked() {
+                        if ui.button(t!("action-clear")).clicked() {
                             self.ai_args_draft.clear();
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(t!("action-cancel")).clicked() {
                             done = true;
                         }
-                        if ui.button("保存").primary().clicked() || submitted {
+                        if ui.button(t!("action-save")).primary().clicked() || submitted {
                             let args = self.ai_args_draft.trim().to_string();
                             if args.is_empty() {
                                 self.store.ai_args.remove(&bin);
@@ -1185,33 +1277,34 @@ impl TermApp {
 
         if self.ai_add_open {
             let mut done = false;
-            ui.dialog("ai-add").title("添加 AI CLI").children(|ui| {
-                ui.text("填写显示名称和可执行文件名（在 PATH 中查找）。")
-                    .text_sm()
-                    .muted();
-                let mut name = std::mem::take(&mut self.ai_add_draft.0);
-                let mut bin = std::mem::take(&mut self.ai_add_draft.1);
-                ui.text_input(&mut name).placeholder("名称，如 My Agent");
-                let submitted = ui
-                    .text_input(&mut bin)
-                    .placeholder("可执行文件，如 my-agent")
-                    .mono()
-                    .submitted();
-                self.ai_add_draft = (name, bin);
-                if let Some(error) = &self.ai_add_error {
-                    let error = error.clone();
-                    let danger = ui.theme().danger;
-                    ui.text(error).text_sm().text_color(danger);
-                }
-                ui.row().gap(8).justify_end().children(|ui| {
-                    if ui.button("取消").clicked() {
-                        done = true;
+            ui.dialog("ai-add")
+                .title(t!("dialog-ai-add-title"))
+                .children(|ui| {
+                    ui.text(t!("dialog-ai-add-hint")).text_sm().muted();
+                    let mut name = std::mem::take(&mut self.ai_add_draft.0);
+                    let mut bin = std::mem::take(&mut self.ai_add_draft.1);
+                    ui.text_input(&mut name)
+                        .placeholder(t!("placeholder-ai-name"));
+                    let submitted = ui
+                        .text_input(&mut bin)
+                        .placeholder(t!("placeholder-ai-bin"))
+                        .mono()
+                        .submitted();
+                    self.ai_add_draft = (name, bin);
+                    if let Some(error) = &self.ai_add_error {
+                        let error = error.clone();
+                        let danger = ui.theme().danger;
+                        ui.text(error).text_sm().text_color(danger);
                     }
-                    if ui.button("添加").primary().clicked() || submitted {
-                        self.add_ai_cli(ui);
-                    }
+                    ui.row().gap(8).justify_end().children(|ui| {
+                        if ui.button(t!("action-cancel")).clicked() {
+                            done = true;
+                        }
+                        if ui.button(t!("action-add")).primary().clicked() || submitted {
+                            self.add_ai_cli(ui);
+                        }
+                    });
                 });
-            });
             if done || ui.dialog_dismissed("ai-add") {
                 self.ai_add_open = false;
                 self.ai_add_error = None;
@@ -1228,9 +1321,12 @@ impl TermApp {
                 .unwrap_or_default();
             let path = self.store.projects.get(index).map(|p| p.path.clone());
             let confirmed = ui
-                .alert_dialog("remove-project", format_args!("移除项目「{name}」？"))
-                .description("项目及其保存的命令会从列表中删除，已打开的终端不受影响。")
-                .confirm("移除")
+                .alert_dialog(
+                    "remove-project",
+                    t!("dialog-remove-project-title", name = &name),
+                )
+                .description(t!("dialog-remove-project-body"))
+                .confirm(t!("action-remove"))
                 .danger()
                 .confirmed();
             if confirmed {
@@ -1283,7 +1379,7 @@ fn command_row(
                 .ghost()
                 .small()
                 .icon(IconName::Play)
-                .tooltip("运行")
+                .tooltip(t!("tooltip-run"))
                 .clicked()
             {
                 action = Some(RowAction::Run);
@@ -1302,7 +1398,7 @@ fn command_row(
                     .ghost()
                     .small()
                     .icon(IconName::Edit)
-                    .tooltip("编辑")
+                    .tooltip(t!("tooltip-edit"))
                     .clicked()
                 {
                     action = Some(RowAction::Edit);
@@ -1312,7 +1408,7 @@ fn command_row(
                     .ghost()
                     .small()
                     .icon(IconName::Trash)
-                    .tooltip("删除")
+                    .tooltip(t!("tooltip-delete"))
                     .clicked()
                 {
                     action = Some(RowAction::Delete);
@@ -1357,7 +1453,7 @@ fn ai_cli_row(ui: &mut Ui<'_>, cli: &AiCli, args: &str, scanning: bool) -> Optio
                 .ghost()
                 .small()
                 .icon(IconName::Play)
-                .tooltip("运行")
+                .tooltip(t!("tooltip-run"))
                 .clicked()
             {
                 action = Some(AiAction::Run);
@@ -1381,14 +1477,17 @@ fn ai_cli_row(ui: &mut Ui<'_>, cli: &AiCli, args: &str, scanning: bool) -> Optio
             });
             ui.spacer();
             if installed {
-                let label = cli.version.clone().unwrap_or_else(|| "已安装".to_string());
+                let label = cli
+                    .version
+                    .clone()
+                    .unwrap_or_else(|| t!("ai-installed").to_string());
                 ui.text(label).text_sm().text_color(theme.success);
                 if ui
                     .button("")
                     .ghost()
                     .small()
                     .icon(IconName::Settings)
-                    .tooltip("自定义参数")
+                    .tooltip(t!("tooltip-ai-args"))
                     .clicked()
                 {
                     action = Some(AiAction::Edit);
@@ -1399,15 +1498,15 @@ fn ai_cli_row(ui: &mut Ui<'_>, cli: &AiCli, args: &str, scanning: bool) -> Optio
                         .ghost()
                         .small()
                         .icon(IconName::Trash)
-                        .tooltip("移除")
+                        .tooltip(t!("tooltip-remove"))
                         .clicked()
                 {
                     action = Some(AiAction::Remove);
                 }
             } else if scanning {
-                ui.text("检测中…").text_sm().muted();
+                ui.text(t!("ai-scanning")).text_sm().muted();
             } else {
-                ui.text("未安装").text_sm().muted();
+                ui.text(t!("ai-not-installed")).text_sm().muted();
             }
         });
     if action.is_none() && response.clicked() {
@@ -1463,6 +1562,7 @@ mod tests {
     use crate::project::Store;
 
     fn harness() -> (TermApp, Offscreen, Context) {
+        crate::i18n::install_for_tests();
         let mut app = TermApp::from_store(Store::default());
         app.ai_scan_enabled = false;
         let target = Offscreen::new(1100.0, 720.0, 1.0).expect("offscreen target");
@@ -1485,6 +1585,116 @@ mod tests {
             !target.snapshot().pixels.is_empty(),
             "the frame painted pixels"
         );
+    }
+
+    /// The center of the widget labelled `label` in the last frame, if it is on screen.
+    fn center_of(ctx: &Context, label: &str) -> Option<(f32, f32)> {
+        let tree = ctx.accessibility();
+        let bounds = tree.nodes.iter().find_map(|(_, node)| {
+            (node.label() == Some(label))
+                .then(|| node.bounds())
+                .flatten()
+        })?;
+        Some((
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        ))
+    }
+
+    fn click(ctx: &mut Context, target: &mut Offscreen, app: &mut TermApp, at: (f32, f32)) {
+        ctx.input.pointer = Some(at);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(target, app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.frame(target, app);
+        ctx.input.released = false;
+        ctx.input.down = false;
+        ctx.frame(target, app);
+    }
+
+    #[test]
+    fn the_view_menu_offers_every_language() {
+        crate::i18n::install_for_tests();
+        let _guard = crate::i18n::language_guard();
+        let store = Store {
+            language: Some("en-US".to_string()),
+            ..Store::default()
+        };
+        let mut app = TermApp::from_store(store);
+        app.ai_scan_enabled = false;
+        let mut target = Offscreen::new(1100.0, 720.0, 1.0).expect("offscreen target");
+        let mut ctx = Context::new(Theme::light());
+        for _ in 0..2 {
+            ctx.frame(&mut target, &mut app);
+        }
+        let view = center_of(&ctx, "View").expect("the View menu");
+        click(&mut ctx, &mut target, &mut app, view);
+        let language = center_of(&ctx, "Language").expect("the Language submenu");
+        // Hovering opens a submenu.
+        ctx.input.pointer = Some(language);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        let tree = ctx.accessibility();
+        let drawn: Vec<String> = tree
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().map(str::to_owned))
+            .collect();
+        for name in ["English", "简体中文"] {
+            assert!(
+                drawn.iter().any(|label| label == name),
+                "{name} is not in the language menu: {drawn:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_saved_language_is_applied_on_boot() {
+        crate::i18n::install_for_tests();
+        let _guard = crate::i18n::language_guard();
+        for (tag, labels) in [
+            (
+                "en-US",
+                [
+                    "File",
+                    "Terminal",
+                    "View",
+                    "Project Commands",
+                    "Add AI CLI…",
+                ],
+            ),
+            (
+                "zh-CN",
+                ["文件", "终端", "视图", "项目命令", "添加 AI CLI…"],
+            ),
+        ] {
+            let store: Store = serde_json::from_str(&format!(r#"{{"language":"{tag}"}}"#)).unwrap();
+            assert_eq!(store.language.as_deref(), Some(tag));
+            let mut app = TermApp::from_store(store);
+            app.ai_scan_enabled = false;
+            let mut target = Offscreen::new(1100.0, 720.0, 1.0).expect("offscreen target");
+            let mut ctx = Context::new(Theme::light());
+            // One frame boots and lays out, the next draws in the switched language.
+            for _ in 0..2 {
+                ctx.frame(&mut target, &mut app);
+            }
+            assert_eq!(cpui::i18n::language().as_deref(), Some(tag));
+            assert_eq!(ctx.locale(), cpui::Locale::for_language(tag).unwrap());
+            let tree = ctx.accessibility();
+            let drawn: Vec<String> = tree
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.label().map(str::to_owned))
+                .collect();
+            for label in labels {
+                assert!(
+                    drawn.iter().any(|text| text == label),
+                    "{tag}: {label} is not on screen: {drawn:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1540,6 +1750,7 @@ mod tests {
     #[test]
     #[ignore = "writes docs screenshots to the temp dir"]
     fn screenshot() {
+        crate::i18n::install_for_tests();
         for (name, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
             let mut app = TermApp::from_store(Store::default());
             let mut target = Offscreen::new(1100.0, 720.0, 1.0).expect("offscreen target");

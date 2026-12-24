@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cpui::Waker;
+use cpui::{Waker, t};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use vt100::Parser;
 
@@ -115,7 +115,7 @@ impl Session {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|e| format!("无法创建伪终端：{e}"))?;
+            .map_err(|e| t!("error-open-pty", error = e.to_string()).to_string())?;
 
         let mut cmd = if cfg!(windows) {
             CommandBuilder::new_default_prog()
@@ -145,16 +145,16 @@ impl Session {
         let child = pair
             .slave
             .spawn_command(cmd)
-            .map_err(|e| format!("无法启动 shell：{e}"))?;
+            .map_err(|e| t!("error-spawn-shell", error = e.to_string()).to_string())?;
         drop(pair.slave);
         let master = pair.master;
 
         let mut writer = master
             .take_writer()
-            .map_err(|e| format!("无法写入伪终端：{e}"))?;
+            .map_err(|e| t!("error-pty-writer", error = e.to_string()).to_string())?;
         let mut reader = master
             .try_clone_reader()
-            .map_err(|e| format!("无法读取伪终端：{e}"))?;
+            .map_err(|e| t!("error-pty-reader", error = e.to_string()).to_string())?;
 
         // Type the command into the fresh shell, so the prompt stays usable
         // after it finishes.
@@ -203,7 +203,7 @@ impl Session {
                 reader_alive.store(false, Ordering::Relaxed);
                 waker.wake();
             })
-            .map_err(|e| format!("无法启动终端读取线程：{e}"))?;
+            .map_err(|e| t!("error-reader-thread", error = e.to_string()).to_string())?;
 
         Ok(Session {
             master,

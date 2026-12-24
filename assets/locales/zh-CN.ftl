@@ -1,0 +1,100 @@
+menu-file = 文件
+menu-new-tab = 新建终端
+menu-open-project = 打开项目目录…
+menu-quit = 退出
+menu-terminal = 终端
+menu-close-tab = 关闭终端
+menu-restart-tab = 重启终端
+menu-clear = 清屏
+menu-copy = 复制
+menu-paste = 粘贴
+menu-select-all = 全选屏幕
+menu-view = 视图
+menu-sidebar = 命令栏
+menu-language = 语言
+menu-open-in-terminal = 在终端中打开
+menu-remove-project = 移除项目
+
+sidebar-projects = 项目
+sidebar-commands = 命令
+sidebar-no-projects = 还没有项目，点 + 添加一个目录
+tooltip-add-project = 添加项目目录…
+tooltip-new-tab-here = 在此项目新建终端
+
+section-project-commands = 项目命令
+commands-empty = 没有项目命令
+tooltip-refresh-commands = 重新检测命令
+tooltip-add-command = 新增命令
+placeholder-command-name = 名称，如 dev
+placeholder-command-line = 命令，如 npm run dev
+placeholder-command-cwd = 目录（默认项目目录）
+tooltip-pick-dir = 选择目录
+dialog-command-cwd = 命令工作目录
+source-saved = 保存
+tooltip-run = 运行
+tooltip-edit = 编辑
+tooltip-delete = 删除
+
+ai-available = { $count } 可用
+ai-scanning = 检测中…
+ai-none = 没有检测到 AI CLI
+ai-add-button = 添加 AI CLI…
+ai-installed = 已安装
+ai-not-installed = 未安装
+tooltip-ai-args = 自定义参数
+tooltip-remove = 移除
+
+action-new-tab = 新建终端
+action-open-project = 打开项目目录…
+action-cancel = 取消
+action-save = 保存
+action-clear = 清空
+action-add = 添加
+action-remove = 移除
+
+tooltip-new-tab-shortcut = 新建终端 (⌘T)
+tooltip-restart-tab = 重启终端
+tooltip-rename-tab = 重命名终端
+tooltip-close-tab = 关闭终端
+tooltip-hide-sidebar = 隐藏命令栏
+tooltip-show-sidebar = 显示命令栏
+tab-failed = { $title } · 失败
+tab-exited = { $title } · 已退出
+
+empty-hint = 选择项目和命令，或直接新建一个终端会话
+status-running = 运行中
+status-exited-code = 已退出 { $code }
+status-exited = 已退出
+status-not-started = 未启动
+
+dialog-rename-tab = 重命名终端
+dialog-ai-args-title = { $name } · 自定义参数
+dialog-ai-args-hint = 额外的命令行参数，会拼在可执行文件后面。留空则直接运行。
+dialog-ai-add-title = 添加 AI CLI
+dialog-ai-add-hint = 填写显示名称和可执行文件名（在 PATH 中查找）。
+placeholder-ai-name = 名称，如 My Agent
+placeholder-ai-bin = 可执行文件，如 my-agent
+dialog-remove-project-title = 移除项目「{ $name }」？
+dialog-remove-project-body = 项目及其保存的命令会从列表中删除，已打开的终端不受影响。
+dialog-pick-project = 选择项目目录
+
+terminal-aria = 终端
+terminal-not-started = 终端尚未启动
+terminal-scrolled = ↑ { $lines } 行 · 键入回到最新
+
+toast-project-added = 已添加项目 { $name }
+toast-dir-missing = 目录不存在：{ $path }
+toast-name-command-required = 名称和命令不能为空
+toast-no-project-dir = 没有可保存到的项目目录
+ai-add-error-empty = 名称和可执行文件都不能为空
+ai-add-error-duplicate = { $bin } 已经在列表里
+ai-add-error-not-found = 在 PATH 中找不到 { $bin }
+error-create-config-dir = 无法创建配置目录：{ $error }
+error-serialize-store = 无法序列化项目列表：{ $error }
+error-write-file = 无法写入 { $path }：{ $error }
+error-save-file = 无法保存 { $path }：{ $error }
+error-open-pty = 无法创建伪终端：{ $error }
+error-spawn-shell = 无法启动 shell：{ $error }
+error-pty-writer = 无法写入伪终端：{ $error }
+error-pty-reader = 无法读取伪终端：{ $error }
+error-reader-thread = 无法启动终端读取线程：{ $error }

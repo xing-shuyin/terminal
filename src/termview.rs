@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use cpui::{Font, Key, Rect, Sizing, Ui, Waker};
+use cpui::{Font, Key, Rect, Sizing, Ui, Waker, t};
 
 use crate::keys;
 use crate::palette::Palette;
@@ -152,7 +152,7 @@ impl TermTab {
             .canvas(Sizing::FILL, Sizing::FILL)
             .ime()
             .keys(&[Key::Tab, Key::Escape, Key::PageUp, Key::PageDown])
-            .aria_label("终端")
+            .aria_label(t!("terminal-aria"))
             .paint(|p| {
                 let (w, h) = p.size();
                 p.rect(Rect::new(0.0, 0.0, w, h), theme.background);
@@ -171,7 +171,10 @@ impl TermTab {
                 p.opaque();
                 let (rows, cols) = grid_dims(w, h, cell_w, line_h);
                 let Some(session) = &self.session else {
-                    let message = self.spawn_error.as_deref().unwrap_or("终端尚未启动");
+                    let message = match &self.spawn_error {
+                        Some(error) => error.clone(),
+                        None => t!("terminal-not-started").to_string(),
+                    };
                     p.text(Font::ui(13.0), (ORIGIN_X, ORIGIN_Y), message, palette.fg);
                     return;
                 };
@@ -192,7 +195,7 @@ impl TermTab {
                         draw_cursor(p, screen, &palette, grid, focused_last);
                     }
                     if scroll > 0 {
-                        let label = format!("↑ {scroll} 行 · 键入回到最新");
+                        let label = t!("terminal-scrolled", lines = scroll).to_string();
                         let label_font = Font::ui(11.0);
                         let width = p.measure(label_font, &label);
                         p.text(
@@ -316,16 +319,20 @@ impl TermTab {
         let mut close = false;
         ui.context_menu(&target).children(|ui| {
             let has_selection = !self.selection_text.is_empty();
-            if ui.menu_item("复制").disabled(!has_selection).clicked() {
+            if ui
+                .menu_item(t!("menu-copy"))
+                .disabled(!has_selection)
+                .clicked()
+            {
                 let text = self.selection_text.clone();
                 ui.copy_text(&text);
             }
-            if ui.menu_item("粘贴").clicked()
+            if ui.menu_item(t!("menu-paste")).clicked()
                 && let Some(text) = ui.clipboard_text()
             {
                 self.write(text.as_bytes());
             }
-            if ui.menu_item("全选屏幕").clicked() {
+            if ui.menu_item(t!("menu-select-all")).clicked() {
                 self.selection = Some(Selection {
                     start: CellPos { row: 0, col: 0 },
                     end: CellPos {
@@ -334,7 +341,7 @@ impl TermTab {
                     },
                 });
             }
-            if ui.menu_item("清屏").clicked() {
+            if ui.menu_item(t!("menu-clear")).clicked() {
                 self.write(b"\x0c");
                 self.scroll = 0;
                 if let Some(session) = &self.session {
@@ -342,10 +349,10 @@ impl TermTab {
                 }
             }
             ui.menu_separator();
-            if ui.menu_item("重启终端").clicked() {
+            if ui.menu_item(t!("menu-restart-tab")).clicked() {
                 restart = true;
             }
-            if ui.menu_item("关闭终端").clicked() {
+            if ui.menu_item(t!("menu-close-tab")).clicked() {
                 close = true;
             }
         });

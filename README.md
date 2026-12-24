@@ -13,7 +13,8 @@
 - **真终端**：`portable-pty` 打开伪终端并启动 `$SHELL`，`vt100` 解析 ANSI 输出，
   支持颜色、光标、备用屏幕、1 万行滚动回溯、鼠标滚轮翻页、拖选复制。
 - **多标签**：每个标签一个独立 shell / 命令，可重启、重命名、关闭；同名同目录的命令会复用并重启原标签。
-- **项目**：通过系统目录选择器添加项目，记住上次打开的项目。
+- **项目**：通过系统目录选择器添加项目，记住上次打开的项目；切换终端时，侧栏自动跟随该终端所在的项目与命令。
+  项目行悬浮时显示 +，一键在该项目新建终端并切换过去。
 - **项目命令**：每个项目可保存自己的命令（名称 / 命令 / 工作目录），也可直接运行自动检测出的命令。
 - **自动检测**（与 pi-web-ui 的服务端检测一致，并略有扩展）：
   - `package.json` 的 `scripts`，按 `bun.lock` / `pnpm-lock.yaml` / `yarn.lock` /
@@ -28,8 +29,12 @@
   Cursor Agent、Aider、Agy、Qwen Code、Amp、Copilot、Crush、Goose、Droid、OpenHands、
   Ollama、llm、ShellGPT、aichat、mods），显示版本号；装了的可一键在项目目录启动，没装的置灰。
   每个 CLI 还可以用齿轮按钮自定义参数（如 `--model opus`），参数随配置保存并在运行时拼接。
-  扫描用的是登录 shell 的 `PATH`（Windows 用系统 PATH），所以 fnm / nvm / Homebrew 装的也能找到。
+  扫描用的是交互式登录 shell 的 `PATH`（Windows 用系统 PATH），所以写在 `.zshrc` / profile 里、
+  由 fnm / nvm / Homebrew 设置的目录也能找到。
 - 项目与命令保存为 JSON，跨启动保留。
+- **多语言**：界面文字（包括框架自带的对话框）支持简体中文与 English，在「视图 → 语言」切换，
+  选择随配置保存；没选过时跟随系统语言（认不出的语言回落英文）。新增一种语言只要在
+  `assets/locales/` 加一份 Fluent 文件并在 `src/i18n.rs` 的 `LANGUAGES` 里登记。
 
 ## 下载与安装
 
@@ -111,6 +116,8 @@ vt100 回滚缓冲（1 万行）。CPUI 自身的基准是 800×600 空闲窗口
 | `src/palette.rs` | ANSI 16 色 / xterm 256 色与深浅色主题 |
 | `src/detect.rs` | 从项目文件检测可运行命令 |
 | `src/project.rs` | 项目 / 命令数据模型与 JSON 持久化 |
+| `src/i18n.rs` | 语言表与 Fluent 翻译的安装（文字在各语言的 `.ftl` 里） |
+| `assets/locales/*.ftl` | 界面文字：`en-US.ftl`（源语言）、`zh-CN.ftl` |
 | `scripts/make_icon.py` | 生成 `assets/icon.png` 与 `assets/icon.ico` |
 | `scripts/package_macos.sh` | 打包、签名并压缩 macOS 的 `Terminal.app` |
 
@@ -120,7 +127,8 @@ vt100 回滚缓冲（1 万行）。CPUI 自身的基准是 800×600 空闲窗口
 cargo test
 ```
 
-覆盖命令检测、按键编码、真实 PTY 会话，以及无窗口的整帧渲染与“输入打到 shell”的端到端测试。
+覆盖命令检测、按键编码、真实 PTY 会话，以及无窗口的整帧渲染与“输入打到 shell”的端到端测试；
+翻译文件之间缺消息、变量不一致，或界面没有按选定语言绘制，测试都会失败。
 
 文档截图由一个默认跳过的测试生成：`cargo test screenshot -- --ignored`（图片写到临时目录）。
 

@@ -131,17 +131,80 @@ fn login_path() -> std::ffi::OsString {
             .unwrap_or(path);
     }
     #[cfg(unix)]
-    if let Ok(shell) = std::env::var("SHELL")
-        && let Ok(out) = std::process::Command::new(shell)
-            .args(["-lc", "printf %s \"$PATH\""])
-            .output()
-    {
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !path.is_empty() {
-            return path.into();
-        }
+    if let Some(path) = interactive_login_path() {
+        return path;
     }
     std::env::var_os("PATH").unwrap_or_default()
+}
+
+const PATH_START: &str = "__TERMINAL_PATH__";
+const PATH_END: &str = "__TERMINAL_END__";
+
+/// The user's shell PATH, probed interactively and as a login shell: version
+/// managers (fnm, nvm) are set up in `.zshrc`, which only an interactive
+/// shell reads, while Homebrew and friends live in profile files.
+///
+/// Compiled on every platform so the Unix branch is type-checked everywhere;
+/// only called on Unix.
+#[cfg_attr(windows, allow(dead_code))]
+fn interactive_login_path() -> Option<std::ffi::OsString> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| {
+        if cfg!(target_os = "macos") {
+            "/bin/zsh".into()
+        } else {
+            "/bin/sh".into()
+        }
+    });
+    // Markers keep banners and prompts printed by rc files out of the value.
+    let probe = format!("printf '{PATH_START}%s{PATH_END}' \"$PATH\"");
+    // Interactive first; a shell whose rc files break the probe still gets
+    // the plain login answer.
+    ["-ilc", "-lc"].into_iter().find_map(|flags| {
+        let mut command = std::process::Command::new(&shell);
+        command.args([flags, probe.as_str()]);
+        run_with_timeout(command, std::time::Duration::from_secs(5))
+            .and_then(|out| marked_path(&out.stdout))
+    })
+}
+
+fn marked_path(stdout: &[u8]) -> Option<std::ffi::OsString> {
+    let text = String::from_utf8_lossy(stdout);
+    let start = text.find(PATH_START)? + PATH_START.len();
+    let end = text[start..].find(PATH_END)? + start;
+    let path = text[start..end].trim();
+    (!path.is_empty()).then(|| path.into())
+}
+
+/// Runs `command` to completion, killing it after `timeout`: rc files that
+/// hang must not keep the scan waiting forever.
+fn run_with_timeout(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    child.wait_with_output().ok()
 }
 
 fn find_exe(path: &std::ffi::OsStr, bin: &str) -> Option<PathBuf> {
@@ -181,8 +244,7 @@ fn is_executable(path: &Path) -> bool {
 /// Runs `exe --version`, giving up after a few seconds, and keeps the first
 /// non-empty line of what it printed.
 fn probe_version(exe: &Path, path: &std::ffi::OsStr) -> Option<String> {
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::process::Command;
 
     let mut command = if cfg!(windows) {
         // npm installs CLIs as .cmd shims, which CreateProcess cannot run
@@ -206,26 +268,8 @@ fn probe_version(exe: &Path, path: &std::ffi::OsStr) -> Option<String> {
         command.arg("--version");
         command
     };
-    let mut child = command
-        .env("PATH", path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_millis(2500);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let out = child.wait_with_output().ok()?;
+    command.env("PATH", path);
+    let out = run_with_timeout(command, std::time::Duration::from_millis(2500))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     clean_version(&stdout).or_else(|| clean_version(&stderr))
@@ -698,6 +742,41 @@ mod tests {
         assert_eq!(clean_version("   \n\t"), None);
         let long = clean_version(&"x".repeat(100)).unwrap();
         assert_eq!(long.chars().count(), 48);
+    }
+
+    #[test]
+    fn the_path_is_read_between_markers() {
+        let noisy =
+            b"Welcome!\n__TERMINAL_PATH__/usr/bin:/opt/homebrew/bin__TERMINAL_END__\nprompt$ ";
+        assert_eq!(
+            marked_path(noisy).map(|p| p.to_string_lossy().into_owned()),
+            Some("/usr/bin:/opt/homebrew/bin".to_string())
+        );
+        assert_eq!(
+            marked_path(b"__TERMINAL_PATH__x__TERMINAL_END__"),
+            Some("x".into())
+        );
+        assert_eq!(marked_path(b"no markers here"), None);
+        assert_eq!(
+            marked_path(b"__TERMINAL_PATH____TERMINAL_END__"),
+            None,
+            "an empty PATH is no answer"
+        );
+    }
+
+    #[test]
+    fn a_quick_helper_returns_its_output() {
+        let command = if cfg!(windows) {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/C", "echo hi"]);
+            command
+        } else {
+            let mut command = std::process::Command::new("printf");
+            command.arg("hi");
+            command
+        };
+        let out = run_with_timeout(command, std::time::Duration::from_secs(5)).expect("output");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
     }
 
     #[test]

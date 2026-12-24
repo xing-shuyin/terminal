@@ -6,6 +6,7 @@
 
 mod app;
 mod detect;
+mod i18n;
 mod keys;
 mod palette;
 mod project;
@@ -18,6 +19,9 @@ use cpui::{Bitmap, Keymap, Options};
 use app::{Command, TermApp};
 
 fn main() -> Result<(), cpui::Error> {
+    // Installed before the first frame, so the framework's own dialogs start in
+    // the same language as the app.
+    i18n::translations().install();
     let keymap = Keymap::new()
         .bind("mod-t", Command::NewTab)
         .bind("mod-w", Command::CloseTab)
