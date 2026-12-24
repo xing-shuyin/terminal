@@ -906,7 +906,7 @@ impl TermApp {
     }
 
     fn paste_clipboard(&mut self, ui: &mut Ui<'_>) {
-        if let Some(text) = ui.clipboard_text()
+        if let Some(text) = crate::shell_env::clipboard_paste_text(ui)
             && let Some(tab) = self.active_tab_mut()
         {
             tab.write(text.as_bytes());

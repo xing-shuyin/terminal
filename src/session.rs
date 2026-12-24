@@ -87,6 +87,14 @@ impl TermState {
     }
 }
 
+
+/// Lock the shared terminal state even if a previous holder panicked (for
+/// example a parser panic caught in the reader thread), so drawing and input
+/// never silently stop for the rest of the session.
+fn lock_state(m: &Mutex<TermState>) -> std::sync::MutexGuard<'_, TermState> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub struct Session {
     master: Box<dyn MasterPty + Send>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
@@ -215,18 +223,23 @@ impl Session {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Err(error) => {
-                            if let Ok(mut state) = reader_shared.lock() {
-                                state.error = Some(error.to_string());
-                            }
+                            let mut state = lock_state(&reader_shared);
+                            state.error = Some(error.to_string());
                             break;
                         }
                         Ok(n) => {
-                            let mut replies = Vec::new();
-                            if let Ok(mut state) = reader_shared.lock() {
-                                state.parser.process(&buf[..n]);
+                            let replies = {
+                                let mut state = lock_state(&reader_shared);
+                                let parser = &mut state.parser;
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    parser.process(&buf[..n]);
+                                }));
                                 state.record(&buf[..n]);
-                                replies = state.scan_queries(&buf[..n]);
-                            }
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    state.scan_queries(&buf[..n])
+                                }))
+                                .unwrap_or_default()
+                            };
                             if !replies.is_empty()
                                 && let Ok(mut writer) = reader_writer.lock()
                             {
@@ -264,14 +277,18 @@ impl Session {
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
-        let rows = rows.max(1);
-        let cols = cols.max(1);
+        let rows = rows.clamp(2, 1000);
+        let cols = cols.clamp(8, 2000);
         if self.size == (rows, cols) {
             return;
         }
         self.size = (rows, cols);
-        if let Ok(mut state) = self.shared.lock() {
-            state.parser.set_size(rows, cols);
+        {
+            let mut state = lock_state(&self.shared);
+            let parser = &mut state.parser;
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                parser.set_size(rows, cols);
+            }));
         }
         let _ = self.master.resize(PtySize {
             rows,
@@ -288,9 +305,7 @@ impl Session {
     /// Reads the terminal state under its lock: for drawing, or for moving
     /// through the scrollback.
     pub fn with_parser<R>(&self, f: impl FnOnce(&mut Parser) -> R) -> Option<R> {
-        self.shared
-            .lock()
-            .ok()
+        Some(lock_state(&self.shared))
             .map(|mut state| f(&mut state.parser))
     }
 
@@ -309,19 +324,14 @@ impl Session {
 
     /// Why reading the PTY stopped early, if it did.
     pub fn read_error(&self) -> Option<String> {
-        self.shared
-            .lock()
-            .ok()
+        Some(lock_state(&self.shared))
             .and_then(|state| state.error.clone())
     }
 
     /// The last bytes the PTY sent, for diagnostics.
     #[allow(dead_code)]
     pub fn raw_tail(&self) -> Vec<u8> {
-        self.shared
-            .lock()
-            .map(|state| state.raw_tail.clone())
-            .unwrap_or_default()
+        lock_state(&self.shared).raw_tail.clone()
     }
 
     /// The exit status, once the child ended: `Some(Some(code))`, or
@@ -408,5 +418,39 @@ mod tests {
         assert_eq!(state.scan_queries(b"\x1b["), Vec::<u8>::new());
         assert_eq!(state.scan_queries(b"6n"), b"\x1b[1;1R".to_vec());
         assert_eq!(state.scan_queries(b"\x1b[5n"), b"\x1b[0n".to_vec());
+    }
+}
+
+#[cfg(test)]
+mod narrow_resize_tests {
+    use super::Session;
+
+    #[test]
+    fn repeated_narrow_resizes_keep_the_parser_usable() {
+        let waker = cpui::Waker::new(|| {});
+        let cwd = std::env::current_dir().unwrap();
+        let Ok(mut session) = Session::spawn(waker, &cwd, None, 30, 100) else {
+            return;
+        };
+        for cols in [30u16, 8, 6, 2, 4, 12, 60] {
+            session.resize(24, cols);
+            for _ in 0..4 {
+                let _ = session.with_parser(|p| p.screen().contents());
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+        session.write(b"echo NARROW_OK_42\r");
+        let mut found = false;
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let text = session
+                .with_parser(|p| p.screen().contents())
+                .unwrap_or_default();
+            if text.contains("NARROW_OK_42") {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "shell must still respond after narrow resizes");
     }
 }

@@ -1,17 +1,16 @@
 //! The environment a terminal window would have.
 //!
 //! Responsibility: the PATH for spawning shells and finding AI CLIs.
-//! Invariant: on Windows it comes from the registry (Machine then User),
-//! because the process's own PATH may hold MSYS-style `/c/...` entries that
-//! cmd cannot use when the app is launched from Git Bash or a similar shell.
+//! Invariant: on Windows it merges the registry PATH (Machine then User) with
+//! valid Windows entries from the parent process's PATH, filtering out
+//! MSYS-style `/c/...` entries that cmd cannot use when launched from Git Bash.
 //! fnm's shell variables are layered on top, as `fnm env` would in a console.
 
-#[cfg(windows)]
 use std::ffi::OsString;
 
-/// The PATH a Windows console gets when opened from Explorer: the Machine
-/// then the User environment, with `%VAR%` references expanded. The process's
-/// own PATH is not merged in, since it can be unusable.
+/// The PATH a Windows console gets: the Machine then the User environment from
+/// the registry (with `%VAR%` references expanded), merged with any valid
+/// Windows entries inherited from the parent process's PATH.
 #[cfg(windows)]
 pub fn windows_path() -> Option<OsString> {
     use winreg::RegKey;
@@ -31,10 +30,95 @@ pub fn windows_path() -> Option<OsString> {
         .flatten()
         .collect::<Vec<_>>()
         .join(";");
-    if joined.is_empty() {
+    let registry = (!joined.is_empty()).then(|| expand_windows_vars(&joined));
+    let process = std::env::var_os("PATH");
+    let cargo_bins = cargo_bin_dirs();
+    merge_windows_paths(registry.as_deref(), process.as_deref(), &cargo_bins)
+}
+
+/// Returns existing Cargo bin directories (`$CARGO_HOME\bin` and
+/// `$USERPROFILE\.cargo\bin`) so `cargo`/`rustc` are found even when the
+/// user's registry `Path` omits them.
+#[cfg(windows)]
+fn cargo_bin_dirs() -> Vec<OsString> {
+    use std::path::PathBuf;
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    let mut dirs = Vec::new();
+    let reg_var = |root, sub: &str, name: &str| -> Option<String> {
+        let key = RegKey::predef(root).open_subkey(sub).ok()?;
+        key.get_value::<String, _>(name).ok()
+    };
+
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .or_else(|| reg_var(HKEY_CURRENT_USER, "Environment", "CARGO_HOME").map(OsString::from))
+        .or_else(|| {
+            reg_var(
+                HKEY_LOCAL_MACHINE,
+                "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+                "CARGO_HOME",
+            )
+            .map(OsString::from)
+        });
+    if let Some(home) = cargo_home {
+        let bin = PathBuf::from(home).join("bin");
+        if bin.is_dir() {
+            dirs.push(bin.into_os_string());
+        }
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let bin = PathBuf::from(profile).join(".cargo").join("bin");
+        if bin.is_dir() {
+            dirs.push(bin.into_os_string());
+        }
+    }
+    dirs
+}
+
+/// Merges registry `PATH` entries with valid Windows entries from `process` and
+/// extra tool directories, skipping empty segments, MSYS `/...` paths, and
+/// case-insensitive duplicates.
+#[cfg(windows)]
+fn merge_windows_paths(
+    registry: Option<&str>,
+    process: Option<&std::ffi::OsStr>,
+    extra: &[OsString],
+) -> Option<OsString> {
+    use std::collections::HashSet;
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut parts: Vec<OsString> = Vec::new();
+    let mut push_entry = |entry: OsString| {
+        let text = entry.to_string_lossy();
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.starts_with('/') {
+            return;
+        }
+        let key = trimmed.trim_end_matches('\\').to_ascii_lowercase();
+        if seen.insert(key) {
+            parts.push(OsString::from(trimmed));
+        }
+    };
+
+    if let Some(reg) = registry {
+        for entry in std::env::split_paths(reg) {
+            push_entry(entry.into_os_string());
+        }
+    }
+    if let Some(proc_path) = process {
+        for entry in std::env::split_paths(proc_path) {
+            push_entry(entry.into_os_string());
+        }
+    }
+    for entry in extra {
+        push_entry(entry.clone());
+    }
+
+    if parts.is_empty() {
         return None;
     }
-    Some(expand_windows_vars(&joined).into())
+    std::env::join_paths(parts).ok()
 }
 
 /// The variables `fnm env` sets for a shell, `PATH` first and prefixed by
@@ -119,6 +203,105 @@ fn expand_windows_vars(text: &str) -> String {
     out
 }
 
+/// Formats file paths for pasting into a shell, quoting paths with spaces or
+/// shell metacharacters and joining multiple paths with spaces.
+pub fn format_paste_paths(paths: &[std::path::PathBuf]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let formatted: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            let s = p.to_string_lossy();
+            if s.contains([' ', '\t', '&', '(', ')', '^', ';', '\'']) {
+                format!("\"{s}\"")
+            } else {
+                s.into_owned()
+            }
+        })
+        .collect();
+    Some(formatted.join(" "))
+}
+
+/// Reads file paths from the system clipboard (`CF_HDROP` on Windows).
+#[cfg(windows)]
+pub fn clipboard_files() -> Option<Vec<std::path::PathBuf>> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+
+    const CF_HDROP: u32 = 15;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(h_wnd_new_owner: *mut core::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(u_format: u32) -> *mut core::ffi::c_void;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn DragQueryFileW(
+            h_drop: *mut core::ffi::c_void,
+            i_file: u32,
+            lpsz_file: *mut u16,
+            cch: u32,
+        ) -> u32;
+    }
+
+    unsafe {
+        if OpenClipboard(core::ptr::null_mut()) == 0 {
+            return None;
+        }
+        struct ClipboardGuard;
+        impl Drop for ClipboardGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    CloseClipboard();
+                }
+            }
+        }
+        let _guard = ClipboardGuard;
+
+        let hdrop = GetClipboardData(CF_HDROP);
+        if hdrop.is_null() {
+            return None;
+        }
+        let count = DragQueryFileW(hdrop, u32::MAX, core::ptr::null_mut(), 0);
+        if count == 0 {
+            return None;
+        }
+        let mut paths = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let len = DragQueryFileW(hdrop, i, core::ptr::null_mut(), 0);
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let copied = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1);
+            if copied > 0 {
+                let os = OsString::from_wide(&buf[..copied as usize]);
+                paths.push(PathBuf::from(os));
+            }
+        }
+        (!paths.is_empty()).then_some(paths)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn clipboard_files() -> Option<Vec<std::path::PathBuf>> {
+    None
+}
+
+/// Returns clipboard text, or formatted file paths when files were copied.
+pub fn clipboard_paste_text(ui: &cpui::Ui<'_>) -> Option<String> {
+    if let Some(text) = ui.clipboard_text()
+        && !text.is_empty()
+    {
+        return Some(text);
+    }
+    clipboard_files().and_then(|paths| format_paste_paths(&paths))
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(windows)]
@@ -149,5 +332,38 @@ mod tests {
             super::fnm_vars(b"not json", std::ffi::OsStr::new(r"C:\")).is_empty(),
             "unreadable output leaves the PATH untouched"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn merge_keeps_process_paths_and_drops_msys_and_dups() {
+        let merged = super::merge_windows_paths(
+            Some(r"C:\Windows\System32;C:\Tools\"),
+            Some(std::ffi::OsStr::new(
+                r"/usr/bin;/c/Windows;c:\tools;C:\Users\dev\.cargo\bin",
+            )),
+            &[
+                std::ffi::OsString::from(r"C:\Users\dev\.cargo\bin"),
+                std::ffi::OsString::from(r"D:\custom\bin"),
+            ],
+        )
+        .expect("merged path");
+        assert_eq!(
+            merged.to_string_lossy(),
+            r"C:\Windows\System32;C:\Tools\;C:\Users\dev\.cargo\bin;D:\custom\bin"
+        );
+    }
+
+    #[test]
+    fn format_paste_paths_quotes_spaces() {
+        let paths = vec![
+            std::path::PathBuf::from(r"D:\terminal\README.md"),
+            std::path::PathBuf::from(r"C:\My Docs\a file.txt"),
+        ];
+        assert_eq!(
+            super::format_paste_paths(&paths).as_deref(),
+            Some(r#"D:\terminal\README.md "C:\My Docs\a file.txt""#)
+        );
+        assert_eq!(super::format_paste_paths(&[]), None);
     }
 }

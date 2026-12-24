@@ -8,6 +8,8 @@ pub struct Encoded {
     pub bytes: Vec<u8>,
     /// The user asked to copy the selection (Command + C).
     pub copy: bool,
+    /// The user asked to paste from the clipboard (Ctrl+V on Windows, Ctrl+Shift+V on Linux/Windows).
+    pub paste: bool,
 }
 
 fn is_apple() -> bool {
@@ -63,10 +65,13 @@ pub fn encode(shortcuts: &[Shortcut], text: &str, has_selection: bool) -> Encode
                     }
                 } else if ctrl {
                     // Windows consoles copy an active selection with plain
-                    // Ctrl+C; elsewhere, and without a selection, it keeps its
-                    // interrupt meaning (Ctrl+Shift+C copies).
+                    // Ctrl+C and paste with Ctrl+V; elsewhere, Ctrl+Shift+C /
+                    // Ctrl+Shift+V copy and paste so Ctrl+C / Ctrl+V keep
+                    // their terminal meanings.
                     if !is_apple() && c == 'c' && (shift || (cfg!(windows) && has_selection)) {
                         out.copy = has_selection;
+                    } else if !is_apple() && c == 'v' && (shift || cfg!(windows)) {
+                        out.paste = true;
                     } else if let Some(byte) = control_byte(c) {
                         out.bytes.push(byte);
                     }
@@ -325,5 +330,38 @@ mod tests {
         assert!(encode(&[cmd_c], "", true).copy);
         assert!(!encode(&[cmd_c], "", false).copy);
         assert!(encode(&[cmd_c], "", true).bytes.is_empty());
+    }
+
+    #[test]
+    fn ctrl_v_pastes_on_windows_and_ctrl_shift_v_on_non_apple() {
+        let ctrl_v = shortcut(
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+            KeyCode::Char('v'),
+        );
+        let ctrl_shift_v = shortcut(
+            Mods {
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+            KeyCode::Char('v'),
+        );
+        if cfg!(windows) {
+            let out = encode(&[ctrl_v], "", false);
+            assert!(out.paste);
+            assert!(out.bytes.is_empty());
+        } else {
+            let out = encode(&[ctrl_v], "", false);
+            assert!(!out.paste);
+            assert_eq!(out.bytes, vec![0x16]);
+        }
+        if !is_apple() {
+            let out = encode(&[ctrl_shift_v], "", false);
+            assert!(out.paste);
+            assert!(out.bytes.is_empty());
+        }
     }
 }

@@ -247,8 +247,21 @@ impl TermTab {
                     self.selection_text.clear();
                 }
             }
+            let mut wrote = !encoded.bytes.is_empty();
+            if encoded.paste
+                && let Some(text) = crate::shell_env::clipboard_paste_text(ui)
+            {
+                self.write(text.as_bytes());
+                wrote = true;
+            }
+            if response.hovered()
+                && let Some(text) = crate::shell_env::format_paste_paths(ui.dropped_files())
+            {
+                self.write(text.as_bytes());
+                wrote = true;
+            }
             self.write(&encoded.bytes);
-            if !encoded.bytes.is_empty() {
+            if wrote {
                 self.scroll = 0;
                 self.selection = None;
                 self.selection_text.clear();
@@ -337,7 +350,7 @@ impl TermTab {
                 ui.copy_text(&text);
             }
             if ui.menu_item(t!("menu-paste")).clicked()
-                && let Some(text) = ui.clipboard_text()
+                && let Some(text) = crate::shell_env::clipboard_paste_text(ui)
             {
                 self.write(text.as_bytes());
             }
