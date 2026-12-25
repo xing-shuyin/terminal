@@ -461,6 +461,45 @@ mod tests {
     }
 
     #[test]
+    fn a_full_line_leaves_the_cursor_on_the_last_column() {
+        // A terminal keeps the cursor on the last column after a full line
+        // (the wrap is pending, not taken). Programs such as agy rely on this
+        // when they move the cursor with relative sequences and rewrite
+        // fragments; leaving the column past the edge shifts every later
+        // fragment onto the wrong row, which shows up as overlapping text.
+        let mut state = TermState::new(3, 10);
+        let parser = &mut state.parser;
+
+        // LF keeps the column: the next character overwrites the last column
+        // of the next row instead of wrapping onto a third row.
+        parser.process(b"abcdefghij\nX");
+        assert_eq!(row_text(parser, 0, 10), "abcdefghij");
+        assert_eq!(row_text(parser, 1, 10), "         X");
+        assert_eq!(row_text(parser, 2, 10), "          ");
+
+        // CUB counts back from the last column.
+        parser.process(b"\x1b[2J\x1b[Habcdefghij\x1b[1DZ");
+        assert_eq!(row_text(parser, 0, 10), "abcdefghZj");
+
+        // EL 0 after a full line clears the last column.
+        parser.process(b"\x1b[2J\x1b[Habcdefghij\x1b[K");
+        assert_eq!(row_text(parser, 0, 10), "abcdefghi ");
+        assert_eq!(parser.screen().cursor_position(), (0, 9));
+    }
+
+    #[test]
+    fn autowrap_off_keeps_the_cursor_on_the_last_column() {
+        let mut state = TermState::new(2, 10);
+        let parser = &mut state.parser;
+        parser.process(b"\x1b[?7labcdefghij\x1b[K");
+        assert_eq!(row_text(parser, 0, 10), "abcdefghi ");
+        assert_eq!(parser.screen().cursor_position(), (0, 9));
+        // A relative move starts from the last column, not one past it.
+        parser.process(b"\x1b[?7labcdefghij\x1b[2DZ");
+        assert_eq!(row_text(parser, 0, 10), "abcdefgZij");
+    }
+
+    #[test]
     fn autowrap_still_wraps_by_default() {
         let mut state = TermState::new(2, 10);
         let parser = &mut state.parser;

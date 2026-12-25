@@ -814,7 +814,6 @@ impl Screen {
 
 impl Screen {
     fn text(&mut self, c: char) {
-        let pos = self.grid().pos();
         let size = self.grid().size();
         let attrs = self.attrs;
 
@@ -837,36 +836,47 @@ impl Screen {
         // reconsidering this behavior, but only with a really good reason
         // (xterm handles this by introducing the concept of triple width
         // cells, which i really don't want to do).
-        if self.mode(MODE_AUTOWRAP) {
-            let mut wrap = false;
-            if pos.col > size.cols - width {
-                let last_cell = self
-                    .grid()
-                    .drawing_cell(crate::grid::Pos {
-                        row: pos.row,
-                        col: size.cols - 1,
-                    })
-                    // pos.row is valid, since it comes directly from
-                    // self.grid().pos() which we assume to always have a valid
-                    // row value. size.cols - 1 is also always a valid column.
-                    .unwrap();
-                if last_cell.has_contents() || last_cell.is_wide_continuation() {
-                    wrap = true;
-                }
-            }
-            self.grid_mut().col_wrap(width, wrap);
-        } else {
-            // DECAWM reset (`CSI ? 7 l`): text that reaches the right margin
-            // overwrites the last column instead of wrapping onto the next
-            // row. Fullscreen TUIs write rows exactly `cols` wide and depend
-            // on this.
-            if pos.col >= size.cols {
+        let autowrap = self.mode(MODE_AUTOWRAP);
+        // A printable character after the cursor came to rest on the last
+        // column wraps to the next row (with autowrap on) or overwrites the
+        // last column (with autowrap off). The cursor never leaves the row.
+        if width > 0 && self.grid().wrap_pending() {
+            self.grid_mut().set_wrap_pending(false);
+            if autowrap {
+                let prev_row = self.grid().pos().row;
+                let scrolled = self.grid_mut().row_inc_scroll(1);
+                self.grid_mut().col_set(0);
+                self.grid_mut()
+                    .mark_wrapped(prev_row.saturating_sub(scrolled), true);
+            } else {
                 self.grid_mut().col_set(size.cols - 1);
             }
-            let pos = self.grid().pos();
-            if width == 2 && pos.col + width > size.cols {
-                // A wide character cannot straddle the right edge; blank the
-                // last cell rather than wrapping it.
+        }
+        let pos = self.grid().pos();
+        if width > 0 {
+            if autowrap {
+                let mut wrap = false;
+                if pos.col > size.cols - width {
+                    let last_cell = self
+                        .grid()
+                        .drawing_cell(crate::grid::Pos {
+                            row: pos.row,
+                            col: size.cols - 1,
+                        })
+                        // pos.row is valid, since it comes directly from
+                        // self.grid().pos() which we assume to always have a valid
+                        // row value. size.cols - 1 is also always a valid column.
+                        .unwrap();
+                    if last_cell.has_contents() || last_cell.is_wide_continuation() {
+                        wrap = true;
+                    }
+                }
+                self.grid_mut().col_wrap(width, wrap);
+            } else if width == 2 && pos.col + width > size.cols {
+                // DECAWM reset (`CSI ? 7 l`): a wide character that cannot
+                // straddle the right edge blanks the last cell instead of
+                // wrapping. Fullscreen TUIs write rows exactly `cols` wide
+                // and depend on this.
                 let attrs = self.attrs;
                 if let Some(cell) = self.grid_mut().drawing_cell_mut(crate::grid::Pos {
                     row: pos.row,
@@ -1071,6 +1081,12 @@ impl Screen {
                 next_cell.clear(crate::attrs::Attrs::default());
                 next_cell.set_wide_continuation(true);
                 self.grid_mut().col_inc(1);
+            }
+            if self.grid().pos().col >= size.cols {
+                self.grid_mut().col_set(size.cols - 1);
+                if autowrap {
+                    self.grid_mut().set_wrap_pending(true);
+                }
             }
         }
     }

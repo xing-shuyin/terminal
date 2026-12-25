@@ -13,6 +13,10 @@ pub struct Grid {
     scrollback: std::collections::VecDeque<crate::row::Row>,
     scrollback_len: usize,
     scrollback_offset: usize,
+    /// Set after a character is drawn in the last column while autowrap is
+    /// on: the cursor stays on the last column and the next printable
+    /// character wraps to the following row. `pos.col` never leaves the row.
+    wrap_pending: bool,
 }
 
 impl Grid {
@@ -29,6 +33,7 @@ impl Grid {
             scrollback: std::collections::VecDeque::new(),
             scrollback_len,
             scrollback_offset: 0,
+            wrap_pending: false,
         }
     }
 
@@ -48,6 +53,7 @@ impl Grid {
     }
 
     pub fn clear(&mut self) {
+        self.wrap_pending = false;
         self.pos = Pos::default();
         self.saved_pos = Pos::default();
         for row in self.drawing_rows_mut() {
@@ -90,6 +96,21 @@ impl Grid {
         self.row_clamp_top(false);
         self.row_clamp_bottom(false);
         self.col_clamp();
+        self.wrap_pending = false;
+    }
+
+    pub fn wrap_pending(&self) -> bool {
+        self.wrap_pending
+    }
+
+    pub fn set_wrap_pending(&mut self, pending: bool) {
+        self.wrap_pending = pending;
+    }
+
+    pub fn mark_wrapped(&mut self, row: u16, wrapped: bool) {
+        if let Some(row) = self.drawing_row_mut(row) {
+            row.wrap(wrapped);
+        }
     }
 
     pub fn pos(&self) -> Pos {
@@ -97,6 +118,7 @@ impl Grid {
     }
 
     pub fn set_pos(&mut self, mut pos: Pos) {
+        self.wrap_pending = false;
         if self.origin_mode {
             pos.row = pos.row.saturating_add(self.scroll_top);
         }
@@ -114,6 +136,7 @@ impl Grid {
     pub fn restore_cursor(&mut self) {
         self.pos = self.saved_pos;
         self.origin_mode = self.saved_origin_mode;
+        self.wrap_pending = false;
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
@@ -462,10 +485,12 @@ impl Grid {
     }
 
     pub fn erase_row(&mut self, attrs: crate::attrs::Attrs) {
+        self.wrap_pending = false;
         self.current_row_mut().clear(attrs);
     }
 
     pub fn erase_row_forward(&mut self, attrs: crate::attrs::Attrs) {
+        self.wrap_pending = false;
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
@@ -475,6 +500,7 @@ impl Grid {
     }
 
     pub fn erase_row_backward(&mut self, attrs: crate::attrs::Attrs) {
+        self.wrap_pending = false;
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
@@ -484,6 +510,7 @@ impl Grid {
     }
 
     pub fn insert_cells(&mut self, count: u16) {
+        self.wrap_pending = false;
         let size = self.size;
         let pos = self.pos;
         let wide = pos.col < size.cols
@@ -508,6 +535,7 @@ impl Grid {
     }
 
     pub fn delete_cells(&mut self, count: u16) {
+        self.wrap_pending = false;
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
@@ -518,6 +546,7 @@ impl Grid {
     }
 
     pub fn erase_cells(&mut self, count: u16, attrs: crate::attrs::Attrs) {
+        self.wrap_pending = false;
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
@@ -527,6 +556,7 @@ impl Grid {
     }
 
     pub fn insert_lines(&mut self, count: u16) {
+        self.wrap_pending = false;
         for _ in 0..count {
             self.rows.remove(usize::from(self.scroll_bottom));
             self.rows.insert(usize::from(self.pos.row), self.new_row());
@@ -536,6 +566,7 @@ impl Grid {
     }
 
     pub fn delete_lines(&mut self, count: u16) {
+        self.wrap_pending = false;
         for _ in 0..(count.min(self.size.rows - self.pos.row)) {
             self.rows
                 .insert(usize::from(self.scroll_bottom) + 1, self.new_row());
@@ -582,6 +613,7 @@ impl Grid {
         }
         self.pos.row = self.scroll_top;
         self.pos.col = 0;
+        self.wrap_pending = false;
     }
 
     fn in_scroll_region(&self) -> bool {
@@ -598,12 +630,14 @@ impl Grid {
     }
 
     pub fn row_inc_clamp(&mut self, count: u16) {
+        self.wrap_pending = false;
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_add(count);
         self.row_clamp_bottom(in_scroll_region);
     }
 
     pub fn row_inc_scroll(&mut self, count: u16) -> u16 {
+        self.wrap_pending = false;
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_add(count);
         let lines = self.row_clamp_bottom(in_scroll_region);
@@ -616,12 +650,14 @@ impl Grid {
     }
 
     pub fn row_dec_clamp(&mut self, count: u16) {
+        self.wrap_pending = false;
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_sub(count);
         self.row_clamp_top(in_scroll_region);
     }
 
     pub fn row_dec_scroll(&mut self, count: u16) {
+        self.wrap_pending = false;
         let in_scroll_region = self.in_scroll_region();
         // need to account for clamping by both row_clamp_top and by
         // saturating_sub
@@ -636,6 +672,7 @@ impl Grid {
     }
 
     pub fn row_set(&mut self, i: u16) {
+        self.wrap_pending = false;
         self.pos.row = i;
         self.row_clamp();
     }
@@ -645,21 +682,25 @@ impl Grid {
     }
 
     pub fn col_inc_clamp(&mut self, count: u16) {
+        self.wrap_pending = false;
         self.pos.col = self.pos.col.saturating_add(count);
         self.col_clamp();
     }
 
     pub fn col_dec(&mut self, count: u16) {
+        self.wrap_pending = false;
         self.pos.col = self.pos.col.saturating_sub(count);
     }
 
     pub fn col_tab(&mut self) {
+        self.wrap_pending = false;
         self.pos.col -= self.pos.col % 8;
         self.pos.col += 8;
         self.col_clamp();
     }
 
     pub fn col_set(&mut self, i: u16) {
+        self.wrap_pending = false;
         self.pos.col = i;
         self.col_clamp();
     }

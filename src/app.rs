@@ -1248,14 +1248,17 @@ impl TermApp {
 
         let ssh_dest = self.active_ssh_dest();
         if self.editing.is_some() {
-            ui.column().px(10).pb(8).gap(6).children(|ui| {
+            ui.column().w_fill().px(10).pb(8).gap(6).children(|ui| {
                 ui.text_input(&mut self.draft.name)
+                    .w_fill()
                     .placeholder(t!("placeholder-command-name"));
                 ui.text_input(&mut self.draft.command)
+                    .w_fill()
                     .placeholder(t!("placeholder-command-line"))
                     .mono();
-                ui.row().gap(4).children(|ui| {
+                ui.row().w_fill().gap(4).children(|ui| {
                     ui.text_input(&mut self.draft.cwd)
+                        .w_fill()
                         .placeholder(t!("placeholder-command-cwd"))
                         .mono();
                     if ssh_dest.is_none()
