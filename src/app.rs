@@ -1058,6 +1058,7 @@ impl TermApp {
                             .ghost()
                             .small()
                             .icon(IconName::FolderPlus)
+                            .icon_only()
                             .tooltip(t!("tooltip-add-project"))
                             .clicked()
                         {
@@ -1068,6 +1069,7 @@ impl TermApp {
                             .ghost()
                             .small()
                             .icon(IconName::Globe)
+                            .icon_only()
                             .tooltip(t!("tooltip-add-ssh-project"))
                             .clicked()
                         {
@@ -1129,6 +1131,7 @@ impl TermApp {
                                         } else {
                                             IconName::Plus
                                         })
+                                        .icon_only()
                                         .tooltip(if ssh.is_some() {
                                             t!("action-connect").to_string()
                                         } else {
@@ -1223,6 +1226,7 @@ impl TermApp {
                     .ghost()
                     .small()
                     .icon(IconName::Refresh)
+                    .icon_only()
                     .tooltip(t!("tooltip-refresh-commands"))
                     .clicked()
                 {
@@ -1234,6 +1238,7 @@ impl TermApp {
                     .ghost()
                     .small()
                     .icon(IconName::Plus)
+                    .icon_only()
                     .tooltip(t!("tooltip-add-command"))
                     .clicked()
                 {
@@ -1259,6 +1264,7 @@ impl TermApp {
                             .ghost()
                             .small()
                             .icon(IconName::FolderOpen)
+                            .icon_only()
                             .tooltip(t!("tooltip-pick-dir"))
                             .clicked()
                     {
@@ -1296,6 +1302,7 @@ impl TermApp {
                         .ghost()
                         .small()
                         .icon(glyph)
+                        .icon_only()
                         .tooltip(t!("action-connect"))
                         .clicked()
                     {
@@ -1328,72 +1335,84 @@ impl TermApp {
         let mut ai_remove: Option<String> = None;
         let mut add_ai = false;
 
-        ui.scroll().fill().px(6).pb(8).children(|ui| {
+        ui.scroll().fill().pb(8).children(|ui| {
             ui.collapsible(t!("section-project-commands"))
                 .default_open(true)
                 .children(|ui| {
-                    if saved.is_empty() && detected.is_empty() {
-                        ui.text(t!("commands-empty")).text_sm().muted().mx(10);
-                    }
-                    let project = self.active_project_index().unwrap_or(0);
-                    let saved_source = t!("source-saved").to_string();
-                    for (index, cmd) in saved.iter().enumerate() {
-                        let action = command_row(ui, &cmd.name, &cmd.command, &saved_source, true);
-                        match action {
-                            Some(RowAction::Run) => {
-                                run =
-                                    Some((cmd.name.clone(), cmd.command.clone(), cmd.cwd.clone()));
+                    // CPUI pads a collapsible body under its arrow. Pull it back to
+                    // the sidebar edge so the run icons align with the project icons.
+                    ui.column().w_fill().ml(-24.0).children(|ui| {
+                        if saved.is_empty() && detected.is_empty() {
+                            ui.text(t!("commands-empty")).text_sm().muted().mx(10);
+                        }
+                        let project = self.active_project_index().unwrap_or(0);
+                        let saved_source = t!("source-saved").to_string();
+                        for (index, cmd) in saved.iter().enumerate() {
+                            let action =
+                                command_row(ui, &cmd.name, &cmd.command, &saved_source, true);
+                            match action {
+                                Some(RowAction::Run) => {
+                                    run = Some((
+                                        cmd.name.clone(),
+                                        cmd.command.clone(),
+                                        cmd.cwd.clone(),
+                                    ));
+                                }
+                                Some(RowAction::Edit) => edit = Some((project, index)),
+                                Some(RowAction::Delete) => delete = Some((project, index)),
+                                None => {}
                             }
-                            Some(RowAction::Edit) => edit = Some((project, index)),
-                            Some(RowAction::Delete) => delete = Some((project, index)),
+                        }
+                        for cmd in &detected {
+                            if command_row(ui, &cmd.name, &cmd.command, cmd.source, false).is_some()
+                            {
+                                run = Some((cmd.name.clone(), cmd.command.clone(), None));
+                            }
+                        }
+                    });
+                });
+            ui.collapsible("AI CLI").default_open(true).children(|ui| {
+                ui.column().w_fill().ml(-24.0).children(|ui| {
+                    // Only what is actually installed: a long list of "not installed"
+                    // entries is noise, and anything missing can be added by hand.
+                    let available: Vec<&AiCli> =
+                        ai_clis.iter().filter(|cli| cli.installed).collect();
+                    if available.is_empty() {
+                        ui.text(if scanning {
+                            t!("ai-scanning")
+                        } else {
+                            t!("ai-none")
+                        })
+                        .text_sm()
+                        .muted()
+                        .mx(10);
+                    } else {
+                        ui.sidebar_label(t!("ai-available", count = available.len()));
+                    }
+                    for cli in available {
+                        let args = self
+                            .store
+                            .ai_args
+                            .get(&cli.bin)
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        match ai_cli_row(ui, cli, args, scanning) {
+                            Some(AiAction::Run) => ai_run = Some(cli.bin.clone()),
+                            Some(AiAction::Edit) => ai_edit = Some(cli.bin.clone()),
+                            Some(AiAction::Remove) => ai_remove = Some(cli.bin.clone()),
                             None => {}
                         }
                     }
-                    for cmd in &detected {
-                        if command_row(ui, &cmd.name, &cmd.command, cmd.source, false).is_some() {
-                            run = Some((cmd.name.clone(), cmd.command.clone(), None));
-                        }
+                    if ui
+                        .button(t!("ai-add-button"))
+                        .ghost()
+                        .small()
+                        .icon(IconName::Plus)
+                        .clicked()
+                    {
+                        add_ai = true;
                     }
                 });
-            ui.collapsible("AI CLI").default_open(true).children(|ui| {
-                // Only what is actually installed: a long list of "not installed"
-                // entries is noise, and anything missing can be added by hand.
-                let available: Vec<&AiCli> = ai_clis.iter().filter(|cli| cli.installed).collect();
-                if available.is_empty() {
-                    ui.text(if scanning {
-                        t!("ai-scanning")
-                    } else {
-                        t!("ai-none")
-                    })
-                    .text_sm()
-                    .muted()
-                    .mx(10);
-                } else {
-                    ui.sidebar_label(t!("ai-available", count = available.len()));
-                }
-                for cli in available {
-                    let args = self
-                        .store
-                        .ai_args
-                        .get(&cli.bin)
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    match ai_cli_row(ui, cli, args, scanning) {
-                        Some(AiAction::Run) => ai_run = Some(cli.bin.clone()),
-                        Some(AiAction::Edit) => ai_edit = Some(cli.bin.clone()),
-                        Some(AiAction::Remove) => ai_remove = Some(cli.bin.clone()),
-                        None => {}
-                    }
-                }
-                if ui
-                    .button(t!("ai-add-button"))
-                    .ghost()
-                    .small()
-                    .icon(IconName::Plus)
-                    .clicked()
-                {
-                    add_ai = true;
-                }
             });
         });
 
@@ -1519,6 +1538,7 @@ impl TermApp {
                     .ghost()
                     .small()
                     .icon(IconName::Plus)
+                    .icon_only()
                     .tooltip(t!("tooltip-new-tab-shortcut"))
                     .clicked()
                 {
@@ -1529,6 +1549,7 @@ impl TermApp {
                     .ghost()
                     .small()
                     .icon(IconName::SplitView)
+                    .icon_only()
                     .tooltip(t!("tooltip-split-right"))
                     .clicked()
                 {
@@ -1539,6 +1560,7 @@ impl TermApp {
                     .ghost()
                     .small()
                     .icon(IconName::PanelBottom)
+                    .icon_only()
                     .tooltip(t!("tooltip-split-down"))
                     .clicked()
                 {
@@ -1550,6 +1572,7 @@ impl TermApp {
                         .ghost()
                         .small()
                         .icon(IconName::Close)
+                        .icon_only()
                         .tooltip(t!("tooltip-close-pane"))
                         .clicked()
                 {
@@ -1562,6 +1585,7 @@ impl TermApp {
                         .ghost()
                         .small()
                         .icon(IconName::RotateCcw)
+                        .icon_only()
                         .tooltip(t!("tooltip-restart-tab"))
                         .clicked()
                     {
@@ -1572,6 +1596,7 @@ impl TermApp {
                         .ghost()
                         .small()
                         .icon(IconName::Edit)
+                        .icon_only()
                         .tooltip(t!("tooltip-rename-tab"))
                         .clicked()
                     {
@@ -1589,6 +1614,7 @@ impl TermApp {
                         .ghost()
                         .small()
                         .icon(IconName::Close)
+                        .icon_only()
                         .tooltip(t!("tooltip-close-tab"))
                         .clicked()
                     {
@@ -1600,6 +1626,7 @@ impl TermApp {
                     .ghost()
                     .small()
                     .icon(IconName::Menu)
+                    .icon_only()
                     .tooltip(if self.sidebar_open {
                         t!("tooltip-hide-sidebar")
                     } else {
@@ -2169,6 +2196,7 @@ fn command_row(
                 .ghost()
                 .small()
                 .icon(IconName::Play)
+                .icon_only()
                 .tooltip(t!("tooltip-run"))
                 .clicked()
             {
@@ -2188,6 +2216,7 @@ fn command_row(
                     .ghost()
                     .small()
                     .icon(IconName::Edit)
+                    .icon_only()
                     .tooltip(t!("tooltip-edit"))
                     .clicked()
                 {
@@ -2198,6 +2227,7 @@ fn command_row(
                     .ghost()
                     .small()
                     .icon(IconName::Trash)
+                    .icon_only()
                     .tooltip(t!("tooltip-delete"))
                     .clicked()
                 {
@@ -2243,6 +2273,7 @@ fn ai_cli_row(ui: &mut Ui<'_>, cli: &AiCli, args: &str, scanning: bool) -> Optio
                 .ghost()
                 .small()
                 .icon(IconName::Play)
+                .icon_only()
                 .tooltip(t!("tooltip-run"))
                 .clicked()
             {
@@ -2277,6 +2308,7 @@ fn ai_cli_row(ui: &mut Ui<'_>, cli: &AiCli, args: &str, scanning: bool) -> Optio
                     .ghost()
                     .small()
                     .icon(IconName::Settings)
+                    .icon_only()
                     .tooltip(t!("tooltip-ai-args"))
                     .clicked()
                 {
@@ -2288,6 +2320,7 @@ fn ai_cli_row(ui: &mut Ui<'_>, cli: &AiCli, args: &str, scanning: bool) -> Optio
                         .ghost()
                         .small()
                         .icon(IconName::Trash)
+                        .icon_only()
                         .tooltip(t!("tooltip-remove"))
                         .clicked()
                 {

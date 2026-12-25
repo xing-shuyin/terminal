@@ -6,6 +6,7 @@
 //! MSYS-style `/c/...` entries that cmd cannot use when launched from Git Bash.
 //! fnm's shell variables are layered on top, as `fnm env` would in a console.
 
+#[cfg(windows)]
 use std::ffi::OsString;
 
 /// The PATH a Windows console gets: the Machine then the User environment from

@@ -6,6 +6,7 @@ const MODE_APPLICATION_CURSOR: u8 = 0b0000_0010;
 const MODE_HIDE_CURSOR: u8 = 0b0000_0100;
 const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
 const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
+const MODE_AUTOWRAP: u8 = 0b0010_0000;
 
 /// The xterm mouse handling mode currently in use.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -99,7 +100,7 @@ impl Screen {
             title: String::default(),
             icon_name: String::default(),
 
-            modes: 0,
+            modes: MODE_AUTOWRAP,
             mouse_protocol_mode: MouseProtocolMode::default(),
             mouse_protocol_encoding: MouseProtocolEncoding::default(),
 
@@ -556,7 +557,10 @@ impl Screen {
     #[must_use]
     pub fn cursor_position(&self) -> (u16, u16) {
         let pos = self.grid().pos();
-        (pos.row, pos.col)
+        let cols = self.grid().size().cols;
+        // A pending wrap leaves the column one past the edge; report the last
+        // real column instead.
+        (pos.row, pos.col.min(cols.saturating_sub(1)))
     }
 
     /// Returns terminal escape sequences sufficient to set the current
@@ -833,23 +837,46 @@ impl Screen {
         // reconsidering this behavior, but only with a really good reason
         // (xterm handles this by introducing the concept of triple width
         // cells, which i really don't want to do).
-        let mut wrap = false;
-        if pos.col > size.cols - width {
-            let last_cell = self
-                .grid()
-                .drawing_cell(crate::grid::Pos {
+        if self.mode(MODE_AUTOWRAP) {
+            let mut wrap = false;
+            if pos.col > size.cols - width {
+                let last_cell = self
+                    .grid()
+                    .drawing_cell(crate::grid::Pos {
+                        row: pos.row,
+                        col: size.cols - 1,
+                    })
+                    // pos.row is valid, since it comes directly from
+                    // self.grid().pos() which we assume to always have a valid
+                    // row value. size.cols - 1 is also always a valid column.
+                    .unwrap();
+                if last_cell.has_contents() || last_cell.is_wide_continuation() {
+                    wrap = true;
+                }
+            }
+            self.grid_mut().col_wrap(width, wrap);
+        } else {
+            // DECAWM reset (`CSI ? 7 l`): text that reaches the right margin
+            // overwrites the last column instead of wrapping onto the next
+            // row. Fullscreen TUIs write rows exactly `cols` wide and depend
+            // on this.
+            if pos.col >= size.cols {
+                self.grid_mut().col_set(size.cols - 1);
+            }
+            let pos = self.grid().pos();
+            if width == 2 && pos.col + width > size.cols {
+                // A wide character cannot straddle the right edge; blank the
+                // last cell rather than wrapping it.
+                let attrs = self.attrs;
+                if let Some(cell) = self.grid_mut().drawing_cell_mut(crate::grid::Pos {
                     row: pos.row,
                     col: size.cols - 1,
-                })
-                // pos.row is valid, since it comes directly from
-                // self.grid().pos() which we assume to always have a valid
-                // row value. size.cols - 1 is also always a valid column.
-                .unwrap();
-            if last_cell.has_contents() || last_cell.is_wide_continuation() {
-                wrap = true;
+                }) {
+                    cell.set(' ', attrs);
+                }
+                return;
             }
         }
-        self.grid_mut().col_wrap(width, wrap);
         let pos = self.grid().pos();
 
         if width == 0 {
@@ -1254,6 +1281,7 @@ impl Screen {
             match param {
                 &[1] => self.set_mode(MODE_APPLICATION_CURSOR),
                 &[6] => self.grid_mut().set_origin_mode(true),
+                &[7] => self.set_mode(MODE_AUTOWRAP),
                 &[9] => self.set_mouse_mode(MouseProtocolMode::Press),
                 &[25] => self.clear_mode(MODE_HIDE_CURSOR),
                 &[47] => self.enter_alternate_grid(),
@@ -1310,6 +1338,7 @@ impl Screen {
             match param {
                 &[1] => self.clear_mode(MODE_APPLICATION_CURSOR),
                 &[6] => self.grid_mut().set_origin_mode(false),
+                &[7] => self.clear_mode(MODE_AUTOWRAP),
                 &[9] => self.clear_mouse_mode(MouseProtocolMode::Press),
                 &[25] => self.set_mode(MODE_HIDE_CURSOR),
                 &[47] => {

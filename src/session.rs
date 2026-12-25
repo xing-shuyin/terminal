@@ -87,7 +87,6 @@ impl TermState {
     }
 }
 
-
 /// Lock the shared terminal state even if a previous holder panicked (for
 /// example a parser panic caught in the reader thread), so drawing and input
 /// never silently stop for the rest of the session.
@@ -231,9 +230,10 @@ impl Session {
                             let replies = {
                                 let mut state = lock_state(&reader_shared);
                                 let parser = &mut state.parser;
-                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    parser.process(&buf[..n]);
-                                }));
+                                let _ =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        parser.process(&buf[..n]);
+                                    }));
                                 state.record(&buf[..n]);
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     state.scan_queries(&buf[..n])
@@ -305,8 +305,7 @@ impl Session {
     /// Reads the terminal state under its lock: for drawing, or for moving
     /// through the scrollback.
     pub fn with_parser<R>(&self, f: impl FnOnce(&mut Parser) -> R) -> Option<R> {
-        Some(lock_state(&self.shared))
-            .map(|mut state| f(&mut state.parser))
+        Some(lock_state(&self.shared)).map(|mut state| f(&mut state.parser))
     }
 
     /// Sets the scrollback offset, clamped to what is kept, and returns it.
@@ -324,8 +323,7 @@ impl Session {
 
     /// Why reading the PTY stopped early, if it did.
     pub fn read_error(&self) -> Option<String> {
-        Some(lock_state(&self.shared))
-            .and_then(|state| state.error.clone())
+        Some(lock_state(&self.shared)).and_then(|state| state.error.clone())
     }
 
     /// The last bytes the PTY sent, for diagnostics.
@@ -418,6 +416,57 @@ mod tests {
         assert_eq!(state.scan_queries(b"\x1b["), Vec::<u8>::new());
         assert_eq!(state.scan_queries(b"6n"), b"\x1b[1;1R".to_vec());
         assert_eq!(state.scan_queries(b"\x1b[5n"), b"\x1b[0n".to_vec());
+    }
+
+    fn row_text(parser: &vt100::Parser, row: u16, cols: u16) -> String {
+        (0..cols)
+            .map(|col| {
+                parser
+                    .screen()
+                    .cell(row, col)
+                    .map(|cell| {
+                        let contents = cell.contents();
+                        if contents.is_empty() {
+                            " ".to_string()
+                        } else {
+                            contents
+                        }
+                    })
+                    .unwrap_or_else(|| " ".to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fullscreen_tui_rows_do_not_wrap_when_autowrap_is_off() {
+        // pi's fullscreen renderer sends `CSI ? 7 l` and then writes rows
+        // exactly `cols` wide. Treating the right margin as a wrap point shifts
+        // every following row, which shows up as garbled overlapping text.
+        let mut state = TermState::new(3, 10);
+        let parser = &mut state.parser;
+        parser.process(b"\x1b[?7labcdefghij\x1b[2;1H0123456789\x1b[3;1Hklmnopqrst");
+        assert_eq!(row_text(parser, 0, 10), "abcdefghij");
+        assert_eq!(row_text(parser, 1, 10), "0123456789");
+        assert_eq!(row_text(parser, 2, 10), "klmnopqrst");
+        assert_eq!(parser.screen().cursor_position(), (2, 9));
+    }
+
+    #[test]
+    fn autowrap_off_overwrites_the_last_column() {
+        let mut state = TermState::new(2, 10);
+        let parser = &mut state.parser;
+        parser.process(b"\x1b[?7labcdefghijkl");
+        assert_eq!(row_text(parser, 0, 10), "abcdefghil");
+        assert_eq!(row_text(parser, 1, 10), "          ");
+    }
+
+    #[test]
+    fn autowrap_still_wraps_by_default() {
+        let mut state = TermState::new(2, 10);
+        let parser = &mut state.parser;
+        parser.process(b"abcdefghijkl");
+        assert_eq!(row_text(parser, 0, 10), "abcdefghij");
+        assert_eq!(row_text(parser, 1, 10), "kl        ");
     }
 }
 

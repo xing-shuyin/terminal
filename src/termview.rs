@@ -535,40 +535,26 @@ fn draw_rows(
                 col += 1;
                 continue;
             }
-            let mut fg = palette.color(first.fgcolor(), palette.fg);
-            let mut bg = palette.color(first.bgcolor(), palette.bg);
-            if first.inverse() {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-            let (bold, italic, underline) = (first.bold(), first.italic(), first.underline());
+            let style = cell_style(first, palette);
             let start = col;
-            let mut text = String::new();
-            while col < cols {
-                let Some(cell) = screen.cell(row, col) else {
+            let mut end = col;
+            while end < cols {
+                let Some(cell) = screen.cell(row, end) else {
                     break;
                 };
-                if cell.is_wide_continuation() {
-                    col += 1;
-                    continue;
-                }
-                let mut cell_fg = palette.color(cell.fgcolor(), palette.fg);
-                let mut cell_bg = palette.color(cell.bgcolor(), palette.bg);
-                if cell.inverse() {
-                    std::mem::swap(&mut cell_fg, &mut cell_bg);
-                }
-                if cell_fg != fg
-                    || cell_bg != bg
-                    || cell.bold() != bold
-                    || cell.italic() != italic
-                    || cell.underline() != underline
-                {
+                if cell.is_wide_continuation() || cell_style(cell, palette) != style {
                     break;
                 }
-                text.push_str(&cell.contents());
-                col += 1;
+                end = end.saturating_add(if cell.is_wide() { 2 } else { 1 });
             }
-            let width = f32::from(col - start) * cell_w;
+            let end = end.min(cols);
+            if end <= start {
+                col += 1;
+                continue;
+            }
+            let (fg, bg, bold, italic, underline) = style;
             let x = origin.0 + f32::from(start) * cell_w;
+            let width = f32::from(end - start) * cell_w;
             let y = origin.1 + f32::from(row) * line_h;
             if bg != palette.bg {
                 p.rect(Rect::new(x, y, width, line_h), bg);
@@ -583,14 +569,61 @@ fn draw_rows(
             if underline {
                 p.rect(Rect::new(x, y + line_h - 1.0, width, 1.0), fg);
             }
-            if !text.trim().is_empty() {
-                p.text(run_font, (x, y), &text, fg);
+            // Place each cell at its own grid column instead of relying on the
+            // font's advances: fallback CJK glyphs are not exactly two cells
+            // wide, so drawing a mixed run as one string makes the rest of the
+            // line drift and overlap the next style run. Pure ASCII (where the
+            // mono font keeps one cell per glyph) is batched for speed.
+            let mut run_col = start;
+            let mut text = String::new();
+            let mut c = start;
+            while c < end {
+                let Some(cell) = screen.cell(row, c) else {
+                    break;
+                };
+                if cell.is_wide_continuation() {
+                    c += 1;
+                    continue;
+                }
+                let contents = cell.contents();
+                let wide = cell.is_wide();
+                if !wide && contents.is_ascii() {
+                    if text.is_empty() {
+                        run_col = c;
+                    }
+                    text.push_str(&contents);
+                } else {
+                    if !text.is_empty() {
+                        let run_x = origin.0 + f32::from(run_col) * cell_w;
+                        p.text(run_font, (run_x, y), &text, fg);
+                        text.clear();
+                    }
+                    if !contents.is_empty() {
+                        let cell_x = origin.0 + f32::from(c) * cell_w;
+                        p.text(run_font, (cell_x, y), &contents, fg);
+                    }
+                }
+                c += if wide { 2 } else { 1 };
             }
-            if col == start {
-                col += 1;
+            if !text.is_empty() {
+                let run_x = origin.0 + f32::from(run_col) * cell_w;
+                p.text(run_font, (run_x, y), &text, fg);
             }
+            col = end;
         }
     }
+}
+
+fn cell_style(
+    cell: &vt100::Cell,
+    palette: &Palette,
+) -> (cpui::Color, cpui::Color, bool, bool, bool) {
+    let mut fg = palette.color(cell.fgcolor(), palette.fg);
+    let mut bg = palette.color(cell.bgcolor(), palette.bg);
+    if cell.inverse() {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    (fg, bg, cell.bold(), cell.italic(), cell.underline())
 }
 
 fn draw_cursor(
