@@ -574,44 +574,59 @@ fn draw_rows(
             // wide, so drawing a mixed run as one string makes the rest of the
             // line drift and overlap the next style run. Pure ASCII (where the
             // mono font keeps one cell per glyph) is batched for speed.
-            let mut run_col = start;
-            let mut text = String::new();
-            let mut c = start;
-            while c < end {
-                let Some(cell) = screen.cell(row, c) else {
-                    break;
-                };
-                if cell.is_wide_continuation() {
-                    c += 1;
-                    continue;
-                }
-                let contents = cell.contents();
-                let wide = cell.is_wide();
-                if !wide && contents.is_ascii() {
-                    if text.is_empty() {
-                        run_col = c;
-                    }
-                    text.push_str(&contents);
-                } else {
-                    if !text.is_empty() {
-                        let run_x = origin.0 + f32::from(run_col) * cell_w;
-                        p.text(run_font, (run_x, y), &text, fg);
-                        text.clear();
-                    }
-                    if !contents.is_empty() {
-                        let cell_x = origin.0 + f32::from(c) * cell_w;
-                        p.text(run_font, (cell_x, y), &contents, fg);
-                    }
-                }
-                c += if wide { 2 } else { 1 };
-            }
-            if !text.is_empty() {
-                let run_x = origin.0 + f32::from(run_col) * cell_w;
-                p.text(run_font, (run_x, y), &text, fg);
+            for (col, text) in run_pieces(screen, row, start, end) {
+                let x = origin.0 + f32::from(col) * cell_w;
+                p.text(run_font, (x, y), &text, fg);
             }
             col = end;
         }
     }
+}
+
+/// Splits one style run into the pieces to draw, each with the column it starts at.
+///
+/// ASCII cells are batched into one string, since the mono font keeps one cell
+/// per glyph. Wide and non-ASCII cells are their own piece, so a fallback glyph
+/// cannot shift the rest of the run. Empty cells — columns the shell skipped
+/// with cursor movement instead of writing a space — end a piece: they still
+/// take a column, so the cells after them keep their own columns instead of
+/// sliding left, away from the cursor.
+fn run_pieces(screen: &vt100::Screen, row: u16, start: u16, end: u16) -> Vec<(u16, String)> {
+    let mut pieces = Vec::new();
+    let mut run_col = start;
+    let mut text = String::new();
+    let mut c = start;
+    while c < end {
+        let Some(cell) = screen.cell(row, c) else {
+            break;
+        };
+        if cell.is_wide_continuation() {
+            c += 1;
+            continue;
+        }
+        let contents = cell.contents();
+        let wide = cell.is_wide();
+        if contents.is_empty() {
+            if !text.is_empty() {
+                pieces.push((run_col, std::mem::take(&mut text)));
+            }
+        } else if !wide && contents.is_ascii() {
+            if text.is_empty() {
+                run_col = c;
+            }
+            text.push_str(&contents);
+        } else {
+            if !text.is_empty() {
+                pieces.push((run_col, std::mem::take(&mut text)));
+            }
+            pieces.push((c, contents));
+        }
+        c += if wide { 2 } else { 1 };
+    }
+    if !text.is_empty() {
+        pieces.push((run_col, text));
+    }
+    pieces
 }
 
 fn cell_style(
@@ -687,5 +702,52 @@ mod tests {
             "less than one row and column once the padding is taken"
         );
         assert_eq!(resize_dims(400.0, 300.0, 8.0, 16.0), Some((17, 47)));
+    }
+
+    fn pieces(bytes: &[u8]) -> Vec<(u16, String)> {
+        let mut parser = vt100::Parser::new(4, 20, 0);
+        parser.process(bytes);
+        run_pieces(parser.screen(), 0, 0, 20)
+    }
+
+    #[test]
+    fn ascii_cells_share_one_piece() {
+        assert_eq!(pieces(b"AGY     AGY"), vec![(0, "AGY     AGY".to_string())]);
+    }
+
+    #[test]
+    fn skipped_columns_keep_the_cells_after_them_in_place() {
+        // Typing a space in the middle of a line makes line editors redraw only
+        // the changed part and skip over the untouched columns with cursor
+        // movement (CSI C), leaving those cells empty rather than spaces.
+        let mut parser = vt100::Parser::new(4, 20, 0);
+        parser.process(b"AGY\x1b[5CAGY");
+        let screen = parser.screen();
+        for col in 3..8 {
+            assert!(
+                screen.cell(0, col).unwrap().contents().is_empty(),
+                "column {col} should be an empty cell"
+            );
+        }
+        assert_eq!(
+            run_pieces(screen, 0, 0, 20),
+            vec![(0, "AGY".to_string()), (8, "AGY".to_string())],
+            "the second word must stay at column 8, not slide to column 3"
+        );
+        assert_eq!(screen.cursor_position(), (0, 11));
+    }
+
+    #[test]
+    fn a_wide_or_fallback_cell_is_its_own_piece() {
+        // '中' is two cells wide; 'é' is one cell but has no ASCII glyph.
+        assert_eq!(
+            pieces("a中b é".as_bytes()),
+            vec![
+                (0, "a".to_string()),
+                (1, "中".to_string()),
+                (3, "b ".to_string()),
+                (5, "é".to_string()),
+            ]
+        );
     }
 }
