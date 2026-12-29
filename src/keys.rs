@@ -8,12 +8,30 @@ pub struct Encoded {
     pub bytes: Vec<u8>,
     /// The user asked to copy the selection (Command + C).
     pub copy: bool,
-    /// The user asked to paste from the clipboard (Ctrl+V on Windows, Ctrl+Shift+V on Linux/Windows).
+    /// The user asked to paste from the clipboard (Ctrl+V or Ctrl+Shift+V
+    /// outside Apple platforms, Shift+Insert too). The matching text that CPUI
+    /// put in the frame is dropped, so the paste lands once.
     pub paste: bool,
 }
 
 fn is_apple() -> bool {
     cfg!(any(target_os = "macos", target_os = "ios"))
+}
+
+/// Whether CPUI itself reads the clipboard for this shortcut and hands the text
+/// over in the frame's `text` (see `Input::push_shortcut`).
+fn cpui_pastes(shortcut: &Shortcut) -> bool {
+    match shortcut.key {
+        KeyCode::Char('v') => {
+            if is_apple() {
+                shortcut.mods.cmd
+            } else {
+                shortcut.mods.ctrl
+            }
+        }
+        KeyCode::Named(Key::Insert) => !is_apple() && shortcut.mods.shift && !shortcut.mods.ctrl,
+        _ => false,
+    }
 }
 
 fn modifier(m: Mods) -> u8 {
@@ -35,6 +53,12 @@ fn csi(bytes: &mut Vec<u8>, params: &str, last: char) {
 pub fn encode(shortcuts: &[Shortcut], text: &str, has_selection: bool) -> Encoded {
     let mut out = Encoded::default();
 
+    // A paste shortcut makes CPUI push the clipboard into `text`. Outside Apple
+    // platforms we read the clipboard ourselves (so copied files become quoted
+    // paths) and drop that text, or every paste would land twice.
+    let pastes = !is_apple() && shortcuts.iter().any(cpui_pastes);
+    out.paste = pastes;
+
     // Option + character is meta input: send ESC and the character, and drop
     // the composed character the platform would have produced as text.
     let meta_char = shortcuts
@@ -43,11 +67,15 @@ pub fn encode(shortcuts: &[Shortcut], text: &str, has_selection: bool) -> Encode
     let ctrl_space = shortcuts
         .iter()
         .any(|s| s.mods.ctrl && matches!(s.key, KeyCode::Char(' ')));
-    if !meta_char && !ctrl_space {
+    if !meta_char && !ctrl_space && !pastes {
         out.bytes.extend_from_slice(text.as_bytes());
     }
 
     for shortcut in shortcuts {
+        // Handled above by reading the clipboard.
+        if pastes && cpui_pastes(shortcut) {
+            continue;
+        }
         let Mods {
             cmd,
             ctrl,
@@ -70,8 +98,6 @@ pub fn encode(shortcuts: &[Shortcut], text: &str, has_selection: bool) -> Encode
                     // their terminal meanings.
                     if !is_apple() && c == 'c' && (shift || (cfg!(windows) && has_selection)) {
                         out.copy = has_selection;
-                    } else if !is_apple() && c == 'v' && (shift || cfg!(windows)) {
-                        out.paste = true;
                     } else if let Some(byte) = control_byte(c) {
                         out.bytes.push(byte);
                     }
@@ -362,6 +388,49 @@ mod tests {
             let out = encode(&[ctrl_shift_v], "", false);
             assert!(out.paste);
             assert!(out.bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_paste_shortcut_sends_the_clipboard_text_only_once() {
+        let ctrl_v = shortcut(
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+            KeyCode::Char('v'),
+        );
+        let shift_insert = shortcut(
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+            KeyCode::Named(Key::Insert),
+        );
+        if is_apple() {
+            // Command + V: the text is the paste, the clipboard is not read here.
+            let cmd_v = shortcut(
+                Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+                KeyCode::Char('v'),
+            );
+            let out = encode(&[cmd_v], "abc", false);
+            assert!(!out.paste);
+            assert_eq!(out.bytes, b"abc");
+            return;
+        }
+        // CPUI puts the clipboard into `text` for these shortcuts; the app must
+        // not send that text as well as reading the clipboard itself.
+        for key in [ctrl_v, shift_insert] {
+            let out = encode(&[key], "abc", false);
+            assert!(out.paste);
+            assert!(
+                out.bytes.is_empty(),
+                "no stray bytes for {key:?}, got {:?}",
+                out.bytes
+            );
         }
     }
 }

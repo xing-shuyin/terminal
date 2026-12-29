@@ -224,6 +224,61 @@ pub fn format_paste_paths(paths: &[std::path::PathBuf]) -> Option<String> {
     Some(formatted.join(" "))
 }
 
+/// Opens a web link with the platform's default browser. Only http(s) is
+/// accepted, so terminal output cannot launch local programs or `file:` paths.
+pub fn open_url(url: &str) -> bool {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut core::ffi::c_void,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show_cmd: i32,
+            ) -> *mut core::ffi::c_void;
+        }
+
+        let operation = wide("open");
+        let target = wide(url);
+        // ShellExecuteW returns a value > 32 on success; going through it
+        // avoids handing the URL to a shell, where `&` would split it.
+        let result = unsafe {
+            ShellExecuteW(
+                core::ptr::null_mut(),
+                operation.as_ptr(),
+                target.as_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                1,
+            )
+        };
+        result as usize > 32
+    }
+    #[cfg(not(windows))]
+    {
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        std::process::Command::new(program)
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+}
+
 /// Reads file paths from the system clipboard (`CF_HDROP` on Windows).
 #[cfg(windows)]
 pub fn clipboard_files() -> Option<Vec<std::path::PathBuf>> {

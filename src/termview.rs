@@ -311,6 +311,14 @@ impl TermTab {
             if let Some(sel) = self.selection
                 && sel.start == sel.end
             {
+                // A plain click (no drag) on a link opens it in the browser.
+                if let Some(session) = &self.session
+                    && let Some(url) = session
+                        .with_parser(|parser| url_at(parser.screen(), sel.start, cols))
+                        .flatten()
+                {
+                    crate::shell_env::open_url(&url);
+                }
                 self.selection = None;
             }
         }
@@ -443,6 +451,93 @@ fn cell_at_clamped(
         row: (cy.max(0.0) as u16).min(rows.saturating_sub(1)),
         col: (cx.max(0.0) as u16).min(cols.saturating_sub(1)),
     })
+}
+
+/// The link under `cell`, if the click landed on one.
+///
+/// Terminals get links in two ways: OSC 8 hyperlinks (which the vendored vt100
+/// parser does not carry) and plain URLs in the text, which is what `gh auth
+/// login` and friends print. This reads the latter straight off the screen,
+/// joining soft-wrapped rows so a URL split at the right edge still resolves.
+fn url_at(screen: &vt100::Screen, cell: CellPos, cols: u16) -> Option<String> {
+    let (rows, _) = screen.size();
+    let mut first = cell.row;
+    while first > 0 && screen.row_wrapped(first - 1) {
+        first -= 1;
+    }
+    let mut last = cell.row;
+    while last + 1 < rows && screen.row_wrapped(last) {
+        last += 1;
+    }
+
+    // One entry per visible character, tagged with the cell it came from.
+    let mut chars: Vec<(char, CellPos)> = Vec::new();
+    for row in first..=last {
+        for col in 0..cols {
+            let Some(content) = screen.cell(row, col) else {
+                continue;
+            };
+            if content.is_wide_continuation() {
+                continue;
+            }
+            let contents = content.contents();
+            if contents.is_empty() {
+                chars.push((' ', CellPos { row, col }));
+            } else {
+                for ch in contents.chars() {
+                    chars.push((ch, CellPos { row, col }));
+                }
+            }
+        }
+    }
+
+    let mut i = 0;
+    while i < chars.len() {
+        let rest = &chars[i..];
+        let prefix = ["https://", "http://"].into_iter().find(|prefix| {
+            rest.len() >= prefix.len()
+                && rest
+                    .iter()
+                    .zip(prefix.chars())
+                    .all(|((ch, _), want)| *ch == want)
+        });
+        let Some(prefix) = prefix else {
+            i += 1;
+            continue;
+        };
+
+        let mut end = i + prefix.len();
+        while end < chars.len() && !is_url_breaker(chars[end].0) {
+            end += 1;
+        }
+        // Sentence punctuation and a closing bracket usually belong to the
+        // output, not to the link.
+        while end > i + prefix.len() && !is_url_body(chars[end - 1].0) {
+            end -= 1;
+        }
+
+        if chars[i..end].iter().any(|(_, pos)| *pos == cell) {
+            let url: String = chars[i..end].iter().map(|(ch, _)| *ch).collect();
+            return Some(url);
+        }
+        i = end.max(i + 1);
+    }
+    None
+}
+
+/// Characters that end a URL.
+fn is_url_breaker(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || matches!(
+            ch,
+            '<' | '>' | '"' | '\'' | '`' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '\\' | '^'
+        )
+}
+
+/// Characters that stay in a URL when they are its last character.
+fn is_url_body(ch: char) -> bool {
+    !matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | '*')
 }
 
 fn selection_text(screen: &vt100::Screen, sel: Selection, cols: u16) -> String {
@@ -748,6 +843,67 @@ mod tests {
                 (3, "b ".to_string()),
                 (5, "é".to_string()),
             ]
+        );
+    }
+
+    fn url_under(text: &[u8], row: u16, col: u16, size: (u16, u16)) -> Option<String> {
+        let mut parser = vt100::Parser::new(size.0, size.1, 0);
+        parser.process(text);
+        url_at(parser.screen(), CellPos { row, col }, size.1)
+    }
+
+    #[test]
+    fn a_printed_url_is_found_under_the_pointer() {
+        let text = b"! First copy your one-time code: ABCD-1234\r\nPress Enter to open https://github.com/login/device in your browser...";
+        let size = (10, 90);
+        // "Press Enter to open " is 20 columns, so the link starts at column 20.
+        assert_eq!(
+            url_under(text, 1, 20, size).as_deref(),
+            Some("https://github.com/login/device"),
+            "clicking anywhere inside the link resolves it"
+        );
+        assert_eq!(
+            url_under(text, 1, 45, size).as_deref(),
+            Some("https://github.com/login/device")
+        );
+        assert_eq!(url_under(text, 1, 19, size), None, "the gap before it");
+        assert_eq!(url_under(text, 1, 60, size), None, "the gap after it");
+        assert_eq!(url_under(text, 0, 30, size), None, "the code is not a link");
+    }
+
+    #[test]
+    fn trailing_punctuation_is_not_part_of_the_link() {
+        let text = b"see (https://example.com/a?b=1&c=2), then go.";
+        let size = (4, 60);
+        assert_eq!(
+            url_under(text, 0, 15, size).as_deref(),
+            Some("https://example.com/a?b=1&c=2")
+        );
+    }
+
+    #[test]
+    fn a_link_split_by_a_soft_wrap_is_joined() {
+        let mut parser = vt100::Parser::new(4, 33, 0);
+        parser.process(b"open https://github.com/login/device right away");
+        let screen = parser.screen();
+        let (_, cols) = screen.size();
+        assert!(screen.row_wrapped(0), "row 0 should soft-wrap into row 1");
+        assert_eq!(
+            url_at(screen, CellPos { row: 1, col: 0 }, cols).as_deref(),
+            Some("https://github.com/login/device"),
+            "the tail on the next row still resolves the whole link"
+        );
+        assert_eq!(
+            url_at(
+                screen,
+                CellPos {
+                    row: 0,
+                    col: cols - 1
+                },
+                cols
+            )
+            .as_deref(),
+            Some("https://github.com/login/device")
         );
     }
 }
